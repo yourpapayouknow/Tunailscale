@@ -18,7 +18,7 @@ xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios15.0-simulator -sdk "$
     -import-objc-header src/ui/TSBridge-Header.h "${ts_ui_root}/SpawnRoot.o" "${ts_ui_root}/TSLocalAPI.o" \
     src/ui/TSTheme.swift src/ui/TSLocalization.swift src/ui/TSLogs.swift src/ui/TSAccount.swift \
     src/ui/TSShareState.swift src/ui/TSViewModel.swift src/ui/SettingsView.swift src/ui/AccountsView.swift \
-    src/ui/TSFileTransfer.swift src/ui/FilesView.swift src/ui/DnsSettingsView.swift src/ui/AboutView.swift \
+    src/ui/TSDropBatch.swift src/ui/TSDropCard.swift src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift src/ui/FilesView.swift src/ui/DnsSettingsView.swift src/ui/AboutView.swift \
     src/ui/HomeView.swift src/share/ShareController.swift tests/ui_snapshots.swift \
     -framework UIKit -framework SwiftUI -framework Foundation -framework AuthenticationServices -framework QuickLook \
     -o "${ts_ui_app}/UIAudit"

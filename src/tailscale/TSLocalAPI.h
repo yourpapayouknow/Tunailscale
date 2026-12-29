@@ -9,6 +9,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface TSTailscalePeer : NSObject
+@property (nonatomic, copy) NSString *nodeID;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, readonly) NSString *displayName;
 @property (nonatomic, copy) NSString *ip;
@@ -43,6 +44,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /* 主 App 和扩展复用系统解析的共享容器 */
 + (nullable NSURL *)sharedContainer;
+/* 只定位“文件”App 的本机下载目录 */
++ (nullable NSURL *)dwnlds;
 /* 配置/获取当前通信使用的共享 Unix Socket 路径 */
 + (void)setCustomSocketPath:(nullable NSString *)path;
 + (NSString *)defaultSocketPath;
@@ -55,6 +58,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)fetchStatusForSocket:(NSString *)path completion:(void(^)(TSTailscaleStatus * _Nullable status, NSError * _Nullable error))completion NS_SWIFT_NAME(fetchStatus(socketPath:completion:));
 /* 检查实际收件存储；NO 且无错误仅表示官方明确报告未配置存储 */
 + (void)checkTaildropForSocket:(NSString *)path completion:(void(^)(BOOL ready, NSError * _Nullable error))completion NS_SWIFT_NAME(checkTaildrop(socketPath:completion:));
+/* 获取已传完的文件清单，后台等待时间短于传输超时 */
++ (void)inboxForSocket:(NSString *)path wait:(BOOL)wait completion:(void(^)(NSData * _Nullable data, NSError * _Nullable error))completion NS_SWIFT_NAME(inbox(socketPath:wait:completion:));
 + (void)requestLoginUrlForSocket:(NSString *)path completion:(void(^)(NSString * _Nullable authUrl, NSError * _Nullable error))completion NS_SWIFT_NAME(requestLoginUrl(socketPath:completion:));
 + (void)listProfilesForSocket:(NSString *)path completion:(void(^)(NSArray<TSTailscaleProfile *> *profiles, NSError * _Nullable error))completion NS_SWIFT_NAME(listProfiles(socketPath:completion:));
 + (void)setControlURL:(NSString *)url socketPath:(NSString *)path completion:(void(^)(BOOL success, NSError * _Nullable error))completion;

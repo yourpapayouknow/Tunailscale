@@ -22,6 +22,12 @@ static NSString *draftSocket = @"/tmp/test-auth-isolated.sock";
         return;
     }
     NSDictionary *selfInfo = @{@"User": @2, @"Expired": @YES, @"KeyExpiry": @"2026-10-17T06:00:00.123Z"};
+    /* 浮窗长轮询和存储就绪探测使用不同等待时长。 */
+    if ([path isEqualToString:@"/localapi/v0/files/?waitsec=4"]) {
+        assert([method isEqualToString:@"GET"] && !body);
+        completion([@"[{\"Name\":\"photo.jpg\",\"Size\":0}]" dataUsingEncoding:NSUTF8StringEncoding], 200, nil);
+        return;
+    }
     if ([path isEqualToString:@"/localapi/v0/files/"]) {
         assert([method isEqualToString:@"GET"] && body == nil);
         if ([scenario isEqualToString:@"storage-missing"]) {
@@ -45,8 +51,8 @@ static NSString *draftSocket = @"/tmp/test-auth-isolated.sock";
     if ([scenario isEqualToString:@"malformed-expiry"]) selfInfo = @{@"KeyExpiry": @"invalid", @"Expired": @"yes"};
     id payload = @{@"BackendState": @"Running", @"Self": selfInfo,
                    @"User": @{@"1": @{@"LoginName": @"not-self"}, @"2": @{@"LoginName": @"self-account"}},
-                   @"Peer": @{@"one": @{@"TailscaleIPs": @[@"100.64.0.2"], @"TaildropTarget": @1, @"PeerAPIURL": @[@"http://100.64.0.2:1234", @3, NSNull.null]},
-                              @"offline": @{@"TailscaleIPs": @[@"100.64.0.3"], @"TaildropTarget": @5},
+                   @"Peer": @{@"one": @{@"ID": @"stable-one", @"Online": @YES, @"TailscaleIPs": @[@"100.64.0.2"], @"TaildropTarget": @1, @"PeerAPIURL": @[@"http://100.64.0.2:1234", @3, NSNull.null]},
+                              @"offline": @{@"Online": @YES, @"TailscaleIPs": @[@"100.64.0.3"], @"TaildropTarget": @5},
                               @"foreign": @{@"TailscaleIPs": @[@"100.64.0.4"], @"TaildropTarget": @9}},
                    @"AuthURL": @"https://login.tailscale.com/a/test"};
     if ([path isEqualToString:@"/localapi/v0/profiles/"]) {
@@ -102,6 +108,13 @@ int main(void) {
             safeStatus &= rejected;
         }
         assert(safeStatus);
+        __block BOOL received = NO;
+        [ScopedAPI inboxForSocket:draftSocket wait:YES completion:^(NSData *data, NSError *error) {
+            assert(!error);
+            NSArray *files = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            received = [files.firstObject[@"Name"] isEqual:@"photo.jpg"] && [files.firstObject[@"Size"] isEqual:@0];
+        }];
+        assert(received);
         for (NSString *value in @[@"storage-ready", @"storage-null", @"storage-missing", @"storage-permission", @"storage-other-error", @"storage-malformed", @"storage-transport"]) {
             scenario = value;
             [ScopedAPI checkTaildropForSocket:draftSocket completion:^(BOOL ready, NSError *error) {
@@ -118,6 +131,9 @@ int main(void) {
             assert(status.peers.count == 3);
             for (TSTailscalePeer *peer in status.peers) {
                 assert(peer.taildropAvailable == ![peer.ip isEqualToString:@"100.64.0.4"]);
+                assert(peer.online == [peer.ip isEqualToString:@"100.64.0.2"]);
+                if (peer.online) assert([peer.nodeID isEqualToString:@"stable-one"]);
+                if ([peer.ip isEqualToString:@"100.64.0.3"]) assert([peer.nodeID isEqualToString:@"offline"]);
                 assert(peer.peerAPIURLs.count == ([peer.ip isEqualToString:@"100.64.0.2"] ? 1 : 0));
             }
             checked = YES;

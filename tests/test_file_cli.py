@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+import zipfile
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -94,6 +95,46 @@ def main(cli):
             assert result.returncode == 0, result.stderr.decode()
             assert set(destination.iterdir()) == previous and len(server.deleted) == 2
 
+            # 弹窗确认的清单固定文件名和大小，后到的文件必须留在收件箱。
+            manifest = root / "batch.json"
+            selected = f"--selection={manifest}"
+            server.inbox = {"确认 #%.txt": b"ok", "later": b"keep"}
+            manifest.write_text(json.dumps([{"Name": "确认 #%.txt", "Size": 2}]))
+            result = run("get", selected, "--conflict=rename", str(destination))
+            assert result.returncode == 0, result.stderr.decode()
+            assert (destination / "确认 #%.txt").read_bytes() == b"ok"
+            assert server.inbox == {"later": b"keep"}
+
+            # 同一决定接收 ZIP 与未打包原件，压缩包完整保留且不自动展开。
+            archive = root / "资料.zip"
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("会议记录.txt", b"test")
+                output.writestr("附件.txt", b"")
+            group = {archive.name: archive.read_bytes(), "照片.txt": b"separate"}
+            server.inbox.update(group)
+            manifest.write_text(json.dumps([{"Name": key, "Size": len(data)} for key, data in group.items()]))
+            result = run("get", selected, "--conflict=rename", str(destination))
+            assert result.returncode == 0 and server.inbox == {"later": b"keep"}
+            assert all((destination / key).read_bytes() == data for key, data in group.items())
+            assert not (destination / "会议记录.txt").exists()
+
+            # 拒绝只删除明确选中的原生文件，不下载正文，不清空其他文件。
+            server.inbox["拒绝.txt"] = b""
+            manifest.write_text(json.dumps([{"Name": "拒绝.txt", "Size": 0}]))
+            result = run("get", selected, "/dev/null")
+            assert result.returncode == 0 and server.inbox == {"later": b"keep"}
+            assert server.deleted[-1] == "拒绝.txt"
+
+            # 空、重复、变化或部分失效的清单不能移动或删除任何文件。
+            keep = {"Name": "later", "Size": 4}
+            for batch in (None, [], [keep, keep], [{"Name": "later", "Size": 3}],
+                          [keep, {"Name": "gone", "Size": 0}], [{"Name": "../later", "Size": 4}]):
+                manifest.write_text(json.dumps(batch))
+                for path in ("/dev/null", str(destination)):
+                    result = run("get", selected, path)
+                    assert result.returncode != 0 and server.inbox == {"later": b"keep"}
+                    assert not (destination / "later").exists()
+
             server.inbox = {"broken": b"partial", "good": b"good"}
             server.truncated = "broken"
             result = run("get", "--conflict=rename", str(destination))
@@ -109,7 +150,7 @@ def main(cli):
             server.target = 9
             result = run("cp", str(destination / "empty"), "100.64.0.2:")
             assert result.returncode != 0 and len(server.sent) == 2, "Sent to a different user's node"
-            print("PASS: real official CLI send/receive, pinned socket, IPv4/IPv6, Unicode, zero-byte, rename, truncated body, inbox retention and native target rejection")
+            print("PASS: official CLI send/receive, batch ZIP and individual file, pinned socket, IPv4/IPv6, Unicode, zero-byte, rename, truncated body, inbox retention and native target rejection")
         finally:
             server.shutdown()
             server.server_close()

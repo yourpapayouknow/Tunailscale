@@ -22,6 +22,7 @@ go version
 
 for PATCH_PATH in \
     "${SCRIPT_DIR}/patches/tailscale-ios-no-scutil.patch" \
+    "${SCRIPT_DIR}/patches/tailscale-taildrop-selection.patch" \
     "${SCRIPT_DIR}/patches/tailscale-ios-native-router.patch"; do
     if git apply --reverse --check "${PATCH_PATH}" >/dev/null 2>&1; then
         echo "$(basename "${PATCH_PATH}") already applied."

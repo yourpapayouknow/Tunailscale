@@ -2,7 +2,7 @@
 import Foundation
 import Darwin
 
-struct TSShareState: Codable {
+struct TSShareState: Codable, Sendable {
     let account: TSAccountItem
     let socket: String
 
@@ -52,9 +52,9 @@ final class TSAccountLease {
     private var descriptor: Int32
 
     // 在共享容器内创建原生 flock，宿主测试可指定独立临时文件
-    init(file: URL, exclusive: Bool) throws {
+    init(file: URL, exclusive: Bool, inherit: Bool = false) throws {
         // 传输锁由 CLI 继承，包含 App 被关闭后也不能切走正在传输的账户
-        descriptor = open(file.path, O_CREAT | O_RDWR | (exclusive ? O_CLOEXEC : 0), 0o600)
+        descriptor = open(file.path, O_CREAT | O_RDWR | (exclusive && !inherit ? O_CLOEXEC : 0), 0o600)
         guard descriptor >= 0 else { throw TSShareState.failure("无法创建账户操作锁 (errno \(errno))") }
         if flock(descriptor, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0 {
             close(descriptor)

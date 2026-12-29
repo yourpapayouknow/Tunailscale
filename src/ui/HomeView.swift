@@ -10,6 +10,7 @@ import SwiftUI
 
 public struct HomeView: View {
     @StateObject private var viewModel = TSViewModel()
+    @Environment(\.scenePhase) private var phase
     @State private var showingSettings = false
     @State private var incomingFile: URL?
     @State private var showingFile = false
@@ -36,7 +37,6 @@ public struct HomeView: View {
                         set: { _ in viewModel.toggleConnection() }
                     ))
                     .labelsHidden()
-                    .toggleStyle(SwitchToggleStyle(tint: TSTheme.primaryLight))
                     .disabled(viewModel.isAuthenticating || viewModel.backendState == "Checking")
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -62,7 +62,6 @@ public struct HomeView: View {
                         Image(systemName: "person.crop.circle.fill")
                             .resizable()
                             .frame(width: 36, height: 36)
-                            .foregroundColor(TSTheme.textSecondary)
                             .frame(minWidth: 44, minHeight: 44)
                     }
                     .accessibilityLabel(TSLocalization.tr("Settings"))
@@ -176,6 +175,12 @@ public struct HomeView: View {
                     }
             }.navigationViewStyle(StackNavigationViewStyle())
         }
+        .onReceive(viewModel.fileTransfer.$received) { directory in
+            if directory != nil { Task { @MainActor in await shwrcvd() } }
+        }
+        .onChange(of: phase) { state in
+            if state == .active { Task { @MainActor in await shwrcvd() } }
+        }
         // 文件打开事件只进入设备选择页，不自动发送或切换账户
         .onOpenURL { url in
             guard url.isFileURL else { return }
@@ -193,6 +198,11 @@ public struct HomeView: View {
                 dismissButton: .default(Text("OK"))
             )
         }
-        .preferredColorScheme(.dark)
+    }
+
+    // 文件页已关闭时也能跳转，后台完成的请求等到前台再打开。
+    @MainActor private func shwrcvd() async {
+        guard phase == .active, let directory = viewModel.fileTransfer.tkrcvd(for: viewModel.activeAccount) else { return }
+        if !(await TSDropBatch.shwfls(directory)) { viewModel.fileTransfer.message = "请在文件中查看下载" }
     }
 }

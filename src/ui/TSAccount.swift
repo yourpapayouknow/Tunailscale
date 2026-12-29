@@ -1,7 +1,7 @@
 // 账户元数据不包含密钥，原生凭据仅保存在独立 state 文件中
 import Foundation
 
-public struct TSAccountItem: Codable, Identifiable, Equatable {
+public struct TSAccountItem: Codable, Identifiable, Equatable, Sendable {
     public var id: String { "\(statePath ?? "legacy")|\(profileId.isEmpty ? name : profileId)" }
     public var name: String
     public var tailnet: String

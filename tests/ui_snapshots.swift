@@ -23,6 +23,8 @@ final class UIAudit: UIResponder, UIApplicationDelegate {
             let peer = TSTailscalePeer()
             peer.name = name + ".preview.ts.net."
             peer.ip = "100.64.0.\(offset + 11)"
+            peer.nodeID = "preview-\(offset)"
+            peer.peerAPIURLs = ["http://\(peer.ip):1234"]
             peer.os = offset == 0 ? "windows" : offset == 1 ? "iOS" : "macOS"
             peer.online = offset < 2
             peer.taildropAvailable = true
@@ -56,7 +58,14 @@ final class UIAudit: UIResponder, UIApplicationDelegate {
         loggedOut.accounts = []; loggedOut.isLoggedIn = false
         let share = SharePanelState()
         share.account = connected.activeAccount; share.peers = connected.peers
-        share.file = URL(fileURLWithPath: "/tmp/中文文件名称与长名称排版检查.txt")
+        share.files = ["中文文件名称与长名称排版检查.txt", "附件.pdf"].map { URL(fileURLWithPath: "/tmp/" + $0) }
+        let document = TSDropFile(name: "会议记录.pdf", size: 58000)
+        let longName = TSDropFile(name: "项目资料归档与附件清单第二次校对版本.zip", size: 1054000)
+        let downloads = (1...48).map { TSDropFile(name: "文稿\($0).pdf", size: Int64($0 * 78000)) }
+        // 在有内容的界面上检查背景模糊，避免纯黑底掩盖材质。
+        func hd(_ files: [TSDropFile]) -> AnyView {
+            AnyView(HomeView(viewModel: connected).overlay { TSDropCard(files: files) { _ in } })
+        }
         let transfer = TSFileTransfer()
         let views: [(String, AnyView)] = [
             ("home", AnyView(HomeView(viewModel: connected))),
@@ -69,18 +78,21 @@ final class UIAudit: UIResponder, UIApplicationDelegate {
             ("files", AnyView(NavigationView { FilesView(viewModel: stopped) })),
             ("dns", AnyView(NavigationView { DnsSettingsView(viewModel: connected) })),
             ("about", AnyView(NavigationView { AboutView() })),
+            ("receive", hd([document])),
+            ("receive-many", hd([longName, document, TSDropFile(name: "说明.txt", size: 0)])),
+            ("receive-pages", hd(downloads)),
             ("share", AnyView(SharePanel(state: share, transfer: transfer, close: {})))
         ]
         for (size, tag) in [(DynamicTypeSize.large, "normal"), (.accessibility1, "large")] {
             for (name, view) in views {
-                screens.append(("\(name)-\(tag)", AnyView(view.dynamicTypeSize(size).environment(\.scenePhase, .active).navigationViewStyle(.stack).preferredColorScheme(.dark).tint(TSTheme.primaryLight)), 0.8))
+                screens.append(("\(name)-\(tag)", AnyView(view.dynamicTypeSize(size).environment(\.scenePhase, .active).navigationViewStyle(.stack).tsthm()), 0.8))
             }
         }
         // 同内容两帧对照证明动画启动及暂停，不依赖肉眼猜测
         for (name, text, phase) in [("active", String(repeating: "完整滚动校验", count: 6), ScenePhase.active), ("fit", "短名称", .active), ("inactive", String(repeating: "完整滚动校验", count: 6), .background)] {
             for (frame, delay) in [("start", 0.8), ("later", 3.5)] {
                 let content = TSScrollText(text: text).frame(width: 140).frame(maxWidth: .infinity, maxHeight: .infinity).background(TSTheme.background)
-                    .environment(\.scenePhase, phase).preferredColorScheme(.dark)
+                    .environment(\.scenePhase, phase).tsthm()
                 screens.append(("scroll-\(name)-\(frame)", AnyView(content), delay))
             }
         }
@@ -94,6 +106,12 @@ final class UIAudit: UIResponder, UIApplicationDelegate {
     private func scroll(in view: UIView) -> UIScrollView? {
         if let value = view as? UIScrollView { return value }
         return view.subviews.lazy.compactMap { self.scroll(in: $0) }.first
+    }
+
+    // 查找收件卡片实际注册的原生按钮。
+    private func btn(_ label: String, in view: UIView) -> UIButton? {
+        if let button = view as? UIButton, button.accessibilityLabel == label { return button }
+        return view.subviews.lazy.compactMap { self.btn(label, in: $0) }.first
     }
 
     // 系统窗口完成布局后输出PNG，长设备列表实际滚动到底部
@@ -117,6 +135,20 @@ final class UIAudit: UIResponder, UIApplicationDelegate {
                 NSLog("PASS: complete IPv4/IPv6 clipboard check after launch")
             }
             window.layoutIfNeeded()
+            // 短清单无翻页，长清单从第一页开始，接收和拒绝始终可点。
+            if name.hasPrefix("receive") {
+                let paged = name.hasPrefix("receive-pages")
+                let single = name.hasPrefix("receive-normal") || name.hasPrefix("receive-large")
+                let back = self.btn(TSLocalization.tr("Previous page"), in: window)
+                let next = self.btn(TSLocalization.tr("Next page"), in: window)
+                precondition(paged ? back?.isEnabled == false && next?.isEnabled == true : back == nil && next == nil)
+                for label in single ? ["Accept", "Decline"] : ["Accept all", "Decline all"] {
+                    let button = self.btn(TSLocalization.tr(label), in: window)!
+                    let frame = button.convert(button.bounds, to: window)
+                    let hit = window.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)
+                    precondition(frame.height.rounded() >= 44 && (hit === button || hit?.isDescendant(of: button) == true))
+                }
+            }
             if name.hasPrefix("home-many-bottom") {
                 guard let scroll = self.scroll(in: window) else { preconditionFailure("Missing peer scroll view") }
                 precondition(scroll.contentSize.height > scroll.bounds.height, "Peer list did not overflow")

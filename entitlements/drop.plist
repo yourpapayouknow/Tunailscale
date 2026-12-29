@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>platform-application</key><true/>
+    <key>com.apple.private.security.no-sandbox</key><true/>
+    <key>com.apple.private.security.storage.AppDataContainers</key><true/>
+    <key>com.apple.private.MobileContainerManager.allowed</key><true/>
+    <key>com.apple.private.security.container-manager</key><true/>
+    <key>com.apple.frontboard.launchapplications</key><true/>
+    <key>com.apple.security.application-groups</key>
+    <array><string>group.com.iwmei.tunailscale</string></array>
+    <key>com.apple.QuartzCore.displayable-context</key><true/>
+    <key>com.apple.QuartzCore.secure-mode</key><true/>
+    <key>com.apple.backboard.client</key><true/>
+    <key>com.apple.springboard.accessibility-window-hosting</key><true/>
+    <key>com.apple.private.hid.client.event-dispatch</key><true/>
+    <key>com.apple.private.hid.client.event-filter</key><true/>
+    <key>com.apple.private.hid.client.event-monitor</key><true/>
+</dict></plist>

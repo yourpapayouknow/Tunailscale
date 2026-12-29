@@ -111,6 +111,15 @@ public final class TSViewModel: ObservableObject {
     private var renewalTimer: Timer?
     private var renewalLease: TSAccountLease?
     private var sharedSocketPath: String?
+    #if os(iOS)
+    let fileTransfer = TSFileTransfer()
+    private var transferObserver: AnyCancellable?
+    private var transferTime: UIBackgroundTaskIdentifier = .invalid
+    #endif
+    #if os(iOS) && !targetEnvironment(simulator)
+    private var dropPID: pid_t = 0
+    private var retryDrop: TimeInterval = 0
+    #endif
     public var isAddingAccount: Bool { addition != nil }
     private let accountsStorageKey = "TS_STORED_ACCOUNTS_KEY"
     private let serverStorageKey = "TS_CUSTOM_SERVER_KEY"
@@ -121,8 +130,29 @@ public final class TSViewModel: ObservableObject {
         TSLocalAPI.setCustomSocketPath(sockPath)
         loadStoredSettings()
         setupLifecycleObservers()
+        #if os(iOS)
+        transferObserver = fileTransfer.$busy.removeDuplicates().sink { [weak self] busy in
+            self?.bgtrnsfr(busy)
+        }
+        #endif
         startPolling()
     }
+
+    #if os(iOS)
+    // 仅在有任务时申请系统允许的后台时间，超时后取消并保留可恢复文件。
+    private func bgtrnsfr(_ busy: Bool) {
+        if busy, transferTime == .invalid {
+            transferTime = UIApplication.shared.beginBackgroundTask(withName: "Taildrop") { [weak self] in
+                guard let self else { return }
+                self.fileTransfer.expr()
+                self.bgtrnsfr(false)
+            }
+        } else if !busy, transferTime != .invalid {
+            UIApplication.shared.endBackgroundTask(transferTime)
+            transferTime = .invalid
+        }
+    }
+    #endif
 
     // 未取得实时状态时不显示已断开
     public var connectionTitle: String {
@@ -197,6 +227,9 @@ public final class TSViewModel: ObservableObject {
     }
 
     public func saveAccounts() {
+        #if os(iOS)
+        fileTransfer.invldt(activeAccount)
+        #endif
         if let data = try? JSONEncoder().encode(accounts) {
             UserDefaults.standard.set(data, forKey: accountsStorageKey)
         }
@@ -637,6 +670,9 @@ public final class TSViewModel: ObservableObject {
                         guard self.pollGeneration == generation, TSLocalAPI.activeSocketPath() == socketPath else { return }
                         self.syncProfiles(profiles)
                         self.checkExpiry(status)
+                        #if os(iOS) && !targetEnvironment(simulator)
+                        self.strtdrp()
+                        #endif
                     } catch {
                         self.errorMessage = error.localizedDescription
                     }
@@ -644,6 +680,30 @@ public final class TSViewModel: ObservableObject {
             }
         }
     }
+
+    #if os(iOS) && !targetEnvironment(simulator)
+    // 主隧道就绪后按需启动独立收件窗口，不给收件进程切换用户身份。
+    private func strtdrp() {
+        if dropPID > 1 {
+            guard SpawnRoot.pollChild(dropPID) != -EAGAIN else { return }
+            dropPID = 0
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard isConnected, !isAuthenticating, activeAccount != nil,
+              sharedSocketPath == TSDaemonMode.tunnel.socketPath, now >= retryDrop,
+              let group = TSShareState.container else { return }
+        // 主应用重新打开时，已有浮窗可能仍在运行。
+        guard let probe = try? TSAccountLease(file: group.appendingPathComponent(TSDropBatch.windowLock), exclusive: true) else { return }
+        probe.release()
+        let executable = Bundle.main.bundleURL.appendingPathComponent("tsdrop-hud")
+        var number: Int32 = 0
+        var detail: NSString?
+        retryDrop = now + 30
+        let result = SpawnRoot.spawnHelperBinary(executable.path, args: [], environment: [:], root: false,
+            logPath: TSLogs.transferURL.path, pid: &dropPID, errNum: &number, errMsg: &detail)
+        if result != 0 { TSLogs.trace("inbox launch failed errno=\(number)", in: nil) }
+    }
+    #endif
 
     // 只更新当前原生账户的有效期；其他账户保留上次已知结果
     private func checkExpiry(_ status: TSTailscaleStatus) {
@@ -1198,6 +1258,10 @@ public final class TSViewModel: ObservableObject {
     }
 
     deinit {
+        #if os(iOS)
+        let time = transferTime
+        if time != .invalid { Task { @MainActor in UIApplication.shared.endBackgroundTask(time) } }
+        #endif
         pollTimer?.invalidate()
         additionTimer?.invalidate()
         renewalTimer?.invalidate()

@@ -21,7 +21,6 @@ public struct DnsSettingsView: View {
                     get: { viewModel.enableMagicDns },
                     set: { viewModel.setMagicDns(enabled: $0) }
                 ))
-                .toggleStyle(SwitchToggleStyle(tint: TSTheme.primaryLight))
                 .font(TSTheme.menuFont)
             }
         }
@@ -33,6 +32,5 @@ public struct DnsSettingsView: View {
                 TSInfoButton(title: "DNS说明", message: "MagicDNS用于通过设备名访问Tailnet内的主机。具体域名和DNS配置由网络管理员设置。")
             }
         }
-        .preferredColorScheme(.dark)
     }
 }

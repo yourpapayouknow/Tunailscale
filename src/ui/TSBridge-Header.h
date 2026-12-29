@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <notify.h>
 #import "../app/SpawnRoot.h"
 #import "../tailscale/TSLocalAPI.h"
 

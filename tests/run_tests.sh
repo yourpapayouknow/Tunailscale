@@ -48,7 +48,7 @@ xcrun swiftc -parse-as-library src/ui/TSViewModel.swift src/ui/TSLocalization.sw
 build/test-viewmodel/test_viewmodel
 
 # 真实文件系统验证官方 CLI 包装的账户隔离和数据完整性边界
-xcrun swiftc -parse-as-library src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSFileTransfer.swift \
+xcrun swiftc -parse-as-library src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSDropBatch.swift src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift \
     tests/test_transfer.swift -o build/test-viewmodel/test_transfer
 build/test-viewmodel/test_transfer
 
@@ -75,9 +75,8 @@ xcrun clang -framework Foundation -fobjc-arc -fsanitize=undefined \
 /tmp/test_terminate_native --socket /tmp/audit-main.sock
 
 # 同版本官方 CLI 通过独立 Unix HTTP 端点验证真实文件协议
-if [[ ! -x build/test-viewmodel/host-tailscale ]]; then
-    (cd build/tailscale-src && go build -tags ts_omit_ssh,ts_omit_aws,ts_omit_kube -o ../test-viewmodel/host-tailscale ./cmd/tailscale)
-fi
+(cd build/tailscale-src && git apply --reverse --check ../../patches/tailscale-taildrop-selection.patch &&
+    go build -tags ts_omit_ssh,ts_omit_aws,ts_omit_kube -o ../test-viewmodel/host-tailscale ./cmd/tailscale)
 [[ "$(go version build/test-viewmodel/host-tailscale)" == *go1.27.3 ]]
 python3 -B tests/test_file_cli.py "${PWD}/build/test-viewmodel/host-tailscale"
 

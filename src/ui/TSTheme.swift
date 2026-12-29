@@ -35,13 +35,37 @@ public enum TSTheme {
     static let radius: CGFloat = 8
 }
 
-// 统一原生列表行高、正文与操作色
+// 原生导航、弹框和按钮沿窗口继承与 SwiftUI 相同的主题。
+private struct TSWindowTint: UIViewRepresentable {
+    final class Anchor: UIView {
+        // 仅设置本入口所在窗口。
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            window?.tintColor = UIColor(TSTheme.primaryLight)
+            window?.overrideUserInterfaceStyle = .dark
+        }
+    }
+
+    // 连接当前界面与所属窗口。
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+
+    // 颜色随窗口挂载，不在页面刷新时写入。
+    func updateUIView(_ view: Anchor, context: Context) {}
+}
+
+// 统一根视图配色、原生列表行高与正文。
 extension View {
+    // 主应用、分享扩展和收件窗口共用主题入口。
+    func tsthm() -> some View {
+        self.preferredColorScheme(.dark)
+            .tint(TSTheme.primaryLight)
+            .background(TSWindowTint().allowsHitTesting(false))
+    }
+
     func tsList() -> some View {
         self.listStyle(InsetGroupedListStyle())
             .font(TSTheme.bodyFont)
             .environment(\.defaultMinListRowHeight, 48)
-            .tint(TSTheme.primaryLight)
     }
 
     // 所有工具栏与信息入口使用同一图标尺寸和点击区域
@@ -111,6 +135,7 @@ extension TSTailscalePeer {
 struct TSScrollText: View {
     let text: String
     var font: Font = TSTheme.bodyFont
+    var alignment: Alignment = .leading
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var phase
     @Environment(\.sizeCategory) private var size
@@ -130,7 +155,7 @@ struct TSScrollText: View {
                     }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: alignment)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)

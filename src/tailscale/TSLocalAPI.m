@@ -7,6 +7,14 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <dlfcn.h>
+
+// 仅查询系统文件提供程序已有的本机容器。
+@interface MCMSharedDataContainer : NSObject
++ (instancetype)containerWithIdentifier:(NSString *)identifier createIfNecessary:(BOOL)create
+                                existed:(BOOL *)existed error:(NSError **)error;
+@property(nonatomic, readonly) NSURL *url;
+@end
 
 @implementation TSTailscalePeer
 /* 界面共用短设备名，原始名称与传输地址保持不变 */
@@ -40,6 +48,26 @@ static NSString *sCustomSocketPath = nil;
 #else
     return nil;
 #endif
+}
+
+// 定位“我的 iPhone”，不创建、替换或枚举系统容器。
++ (NSURL *)dwnlds {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_LAZY);
+    });
+    Class cls = NSClassFromString(@"MCMSharedDataContainer");
+    if (![cls respondsToSelector:@selector(containerWithIdentifier:createIfNecessary:existed:error:)]) return nil;
+    NSError *error = nil;
+    MCMSharedDataContainer *local = [cls containerWithIdentifier:@"group.com.apple.FileProvider.LocalStorage"
+                                             createIfNecessary:NO existed:NULL error:&error];
+    NSURL *base = local.url;
+    if (!base.isFileURL) {
+        NSLog(@"[TSTransfer] local downloads unavailable code=%ld", (long)error.code);
+        return nil;
+    }
+    return [[base URLByAppendingPathComponent:@"File Provider Storage" isDirectory:YES]
+            URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
 }
 
 + (NSString *)defaultSocketPath {
@@ -118,7 +146,7 @@ static NSString *sCustomSocketPath = nil;
         NSMutableString *httpHead = [NSMutableString string];
         [httpHead appendFormat:@"%@ %@ HTTP/1.0\r\n", method, path];
         [httpHead appendString:@"Host: local-tailscaled.sock\r\n"];
-        [httpHead appendString:@"User-Agent: TSNativeTailscale/1.0\r\n"];
+        [httpHead appendString:@"User-Agent: TSNativeTailscale/1.1.0\r\n"];
         [httpHead appendString:@"Connection: close\r\n"];
         if (body && body.length > 0) {
             [httpHead appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
@@ -322,6 +350,9 @@ static NSString *sCustomSocketPath = nil;
                 if (!pVal || ![pVal isKindOfClass:[NSDictionary class]]) continue;
                 NSDictionary *p = (NSDictionary *)pVal;
                 TSTailscalePeer *item = [[TSTailscalePeer alloc] init];
+                /* 以稳定节点 ID 核对重试目标，旧后台退回节点公钥。 */
+                NSString *stable = [p[@"ID"] isKindOfClass:NSString.class] ? p[@"ID"] : nil;
+                item.nodeID = stable.length ? stable : ([key isKindOfClass:NSString.class] ? key : @"");
                 
                 id dnsName = p[@"DNSName"];
                 id hostName = p[@"HostName"];
@@ -348,9 +379,10 @@ static NSString *sCustomSocketPath = nil;
                 
                 id onlineVal = p[@"Online"];
                 item.online = (onlineVal && [onlineVal respondsToSelector:@selector(boolValue)]) ? [onlineVal boolValue] : NO;
-                /* 官方 TaildropTarget 1 为可发送，5 为暂时离线但允许探测 */
+                /* 保留离线目标供列表显示，禁止用陈旧的在线标记发起传输。 */
                 id target = p[@"TaildropTarget"];
                 item.taildropAvailable = [target isKindOfClass:NSNumber.class] && ([target integerValue] == 1 || [target integerValue] == 5);
+                if (item.taildropAvailable && [target integerValue] == 5) item.online = NO;
                 /* 仅保留后台提供的原生 PeerAPI 接收地址 */
                 id urls = p[@"PeerAPIURL"];
                 item.peerAPIURLs = [urls isKindOfClass:NSArray.class] ? [urls filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id value, NSDictionary *bindings) { return [value isKindOfClass:NSString.class]; }]] : @[];
@@ -364,22 +396,28 @@ static NSString *sCustomSocketPath = nil;
 }
 
 /* 只有真实收件接口可用才判定存储就绪，不把任意 HTTP 错误当成配置缺失 */
-+ (void)checkTaildropForSocket:(NSString *)sockPath completion:(void(^)(BOOL, NSError *))completion {
-    [self sendRequestToSocketPath:sockPath method:@"GET" path:@"/localapi/v0/files/" body:nil completion:^(NSData *data, NSInteger code, NSError *error) {
-        if (error) { completion(NO, error); return; }
++ (void)inboxForSocket:(NSString *)sockPath wait:(BOOL)wait completion:(void(^)(NSData *, NSError *))completion {
+    NSString *path = wait ? @"/localapi/v0/files/?waitsec=4" : @"/localapi/v0/files/";
+    [self sendRequestToSocketPath:sockPath method:@"GET" path:path body:nil completion:^(NSData *data, NSInteger code, NSError *error) {
+        if (error) { completion(nil, error); return; }
+        if (code == 200 && data) { completion(data, nil); return; }
         NSString *body = [[NSString alloc] initWithData:data ?: [NSData data] encoding:NSUTF8StringEncoding] ?: @"";
         if (code == 500 && [[body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:@"Taildrop disabled; no storage directory"]) {
-            completion(NO, nil);
+            completion(nil, nil);
             return;
         }
-        if (code == 200) {
-            NSError *parseError = nil;
-            id files = [NSJSONSerialization JSONObjectWithData:data ?: [NSData data] options:NSJSONReadingFragmentsAllowed error:&parseError];
-            if ([files isKindOfClass:NSArray.class] || files == NSNull.null) { completion(YES, nil); return; }
-            completion(NO, parseError ?: [NSError errorWithDomain:@"TSLocalAPI" code:EINVAL userInfo:@{NSLocalizedDescriptionKey: @"收件存储返回了无效响应"}]);
-            return;
-        }
-        completion(NO, [NSError errorWithDomain:@"TSLocalAPI" code:code userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"检查 Taildrop 存储失败 (HTTP %ld): %@", (long)code, body]}]);
+        completion(nil, [NSError errorWithDomain:@"TSLocalAPI" code:code userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"检查 Taildrop 存储失败 (HTTP %ld): %@", (long)code, body]}]);
+    }];
+}
+
+/* 就绪检查区分未配置存储、空清单和错误响应 */
++ (void)checkTaildropForSocket:(NSString *)sockPath completion:(void(^)(BOOL, NSError *))completion {
+    [self inboxForSocket:sockPath wait:NO completion:^(NSData *data, NSError *error) {
+        if (error || !data) { completion(NO, error); return; }
+        NSError *parseError = nil;
+        id files = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:&parseError];
+        if ([files isKindOfClass:NSArray.class] || files == NSNull.null) { completion(YES, nil); return; }
+        completion(NO, parseError ?: [NSError errorWithDomain:@"TSLocalAPI" code:EINVAL userInfo:@{NSLocalizedDescriptionKey: @"收件存储返回了无效响应"}]);
     }];
 }
 

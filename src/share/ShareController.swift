@@ -7,13 +7,16 @@ import Combine
 @objc(ShareController)
 final class ShareController: UIViewController {
     private let state = SharePanelState()
-    private let staging = FileManager.default.temporaryDirectory.appendingPathComponent("ts-share-\(UUID().uuidString)")
+    private let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ts-share-\(UUID().uuidString)")
+    private var staging: URL { workspace.appendingPathComponent("Taildrop", isDirectory: true) }
     private var closed = false
     private lazy var transfer = TSFileTransfer(executable: Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tailscale").path)
 
-    // 加载系统提供的单文件，注册规则不接受批量或文本链接
+    // 逐个保存系统提供的文件，整批就绪后才允许选择接收设备
     override func viewDidLoad() {
         super.viewDidLoad()
+        state.staging = staging
+        state.refresh = { [weak self] in await self?.loadAccount() }
         let panel = UIHostingController(rootView: SharePanel(state: state, transfer: transfer) { [weak self] in self?.close() })
         addChild(panel)
         panel.view.frame = view.bounds
@@ -21,62 +24,81 @@ final class ShareController: UIViewController {
         view.addSubview(panel.view)
         panel.didMove(toParent: self)
         let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
-        guard providers.count == 1, let provider = providers.first else { state.error = "请一次分享一个文件"; return }
-        let staging = self.staging
-        let delivered: (URL?, Error?) -> Void = { [weak self] url, error in
+        guard !providers.isEmpty else { state.error = "没有可分享的文件"; return }
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                if let error = error { throw error }
-                guard let url = url else { throw TSShareState.failure("无法读取分享文件") }
-                let file = try TSFileTransfer.stage(url, in: staging)
-                Task { @MainActor [weak self] in
-                    guard let self = self, !self.closed else { try? FileManager.default.removeItem(at: staging); return }
-                    self.state.file = file
-                    self.loadAccount()
+                var files: [URL] = []
+                for provider in providers {
+                    guard !closed else { return }
+                    files.append(try await Self.stg(provider, in: staging))
+                    guard !closed else { try? FileManager.default.removeItem(at: workspace); return }
                 }
+                state.files = files
+                await loadAccount()
             } catch {
-                Task { @MainActor [weak self] in self?.state.error = error.localizedDescription }
+                if closed { try? FileManager.default.removeItem(at: workspace) }
+                else { state.error = error.localizedDescription }
             }
         }
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { value, error in delivered(value as? URL, error) }
-        } else if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .data) == true }) {
-            provider.loadFileRepresentation(forTypeIdentifier: type, completionHandler: delivered)
-        } else { state.error = "该分享内容不是可发送的文件" }
+    }
+
+    // 在提供方回收临时文件前完成复制，遇到重名保留两份。
+    nonisolated private static func stg(_ provider: NSItemProvider, in staging: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { result in
+            let delivered: @Sendable (URL?, Error?) -> Void = { url, error in
+                do {
+                    if let error { throw error }
+                    guard let url else { throw TSShareState.failure("无法读取分享文件") }
+                    result.resume(returning: try TSFileTransfer.stage(url, in: staging))
+                } catch { result.resume(throwing: error) }
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in delivered(item as? URL, error) }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier) {
+                provider.loadFileRepresentation(forTypeIdentifier: UTType.folder.identifier, completionHandler: delivered)
+            } else if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .data) == true }) {
+                provider.loadFileRepresentation(forTypeIdentifier: type, completionHandler: delivered)
+            } else { result.resume(throwing: TSShareState.failure("请选择文件")) }
+        }
     }
 
     // 实时确认连接、有效期和 Profile，不能仅信任共享文件中的旧元数据
-    private func loadAccount() {
+    private func loadAccount() async {
+        guard !state.refreshing, !transfer.busy, !closed, !state.files.isEmpty else { return }
+        state.refreshing = true
+        defer { state.refreshing = false }
         do {
             let snapshot = try TSShareState.load()
-            TSLogs.trace("share snapshot build=\(TSLogs.build) socket=\(snapshot.socket)", in: nil)
-            TSLocalAPI.fetchStatus(socketPath: snapshot.socket) { [weak self] status, error in
-                Task { @MainActor [weak self] in
-                    guard let self = self, !self.closed else { return }
-                    // 记录真实校验分支，不把接口失败误当作账户掉线
-                    TSLogs.trace("share status state=\(status?.backendState ?? "<none>") expired=\(status?.keyExpired.description ?? "<none>") expiry=\(status?.keyExpiry?.description ?? "<none>") error=\(error?.localizedDescription ?? "<none>")", in: nil)
-                    if let error = error { self.state.error = "无法访问后台：\(error.localizedDescription)"; return }
-                    guard let status = status, status.backendState == "Running", !status.keyExpired,
-                          status.keyExpiry.map({ $0 > Date() }) ?? true else {
-                        self.state.error = "请先打开App连接或重新认证当前账户"
-                        return
-                    }
-                    self.state.account = snapshot.account
-                    self.state.peers = status.peers.filter { $0.taildropAvailable }
-                    self.transfer.configure(account: snapshot.account, socketPath: snapshot.socket)
-                }
+            guard snapshot.socket == TSLocalAPI.defaultSocketPath() else { throw TSShareState.failure("请先连接当前账户") }
+            let status = try await TSLocalAPI.fetchStatus(socketPath: snapshot.socket)
+            guard !closed else { return }
+            guard status.backendState == "Running", !status.keyExpired, status.keyExpiry.map({ $0 > Date() }) ?? true else {
+                throw TSShareState.failure("请先连接当前账户")
             }
+            let current = try TSShareState.load()
+            guard current.account.id == snapshot.account.id, current.account.nodeID == snapshot.account.nodeID,
+                  current.account.serverUrl == snapshot.account.serverUrl, current.socket == snapshot.socket else {
+                throw TSShareState.failure("后台账户已改变")
+            }
+            state.error = nil
+            state.account = snapshot.account
+            state.peers = status.peers.filter { $0.taildropAvailable }
+            transfer.configure(account: snapshot.account, socketPath: snapshot.socket)
         } catch {
+            state.account = nil
+            state.peers = []
             TSLogs.trace("share snapshot error=\(error.localizedDescription)", in: nil)
-            state.error = "请先打开App完成连接：\(error.localizedDescription)"
+            state.error = "无法获取设备：\(error.localizedDescription)"
         }
     }
 
     // 取消扩展只清理本次传输副本，不停止主 App 后台服务
     private func close() {
-        transfer.cancel()
-        guard !transfer.busy else { return }
+        if transfer.busy { transfer.cancel(); return }
+        transfer.dscrd()
         closed = true
-        do { if FileManager.default.fileExists(atPath: staging.path) { try FileManager.default.removeItem(at: staging) } }
+        do { if FileManager.default.fileExists(atPath: workspace.path) { try FileManager.default.removeItem(at: workspace) } }
         catch { state.error = error.localizedDescription; return }
         extensionContext?.completeRequest(returningItems: nil)
     }
@@ -84,7 +106,10 @@ final class ShareController: UIViewController {
 
 // 分享面板仅保存本次文件和可选设备
 final class SharePanelState: ObservableObject {
-    @Published var file: URL?
+    var staging: URL?
+    var refresh: @MainActor () async -> Void = {}
+    @Published var refreshing = false
+    @Published var files: [URL] = []
     @Published var account: TSAccountItem?
     @Published var peers: [TSTailscalePeer] = []
     @Published var error: String?
@@ -98,29 +123,35 @@ struct SharePanel: View {
     var body: some View {
         NavigationView {
             List {
+                if transfer.busy { TSFileProgressView(transfer: transfer) }
+                TSFileRetry(transfer: transfer, peers: state.peers).disabled(state.refreshing)
                 Section(header: Text("发送文件")) {
-                    Label { TSScrollText(text: state.file?.lastPathComponent ?? "正在读取文件") } icon: { Image(systemName: "doc") }
+                    if state.files.isEmpty && state.error == nil { ProgressView("正在读取文件") }
+                    ForEach(state.files, id: \.self) { file in
+                        Label { TSScrollText(text: file.lastPathComponent) } icon: { Image(systemName: file.hasDirectoryPath ? "folder" : "doc") }
+                    }
                     if let account = state.account {
                         Label { TSScrollText(text: account.name, font: TSTheme.detailFont) } icon: { Image(systemName: "person.crop.circle") }
                             .foregroundColor(TSTheme.textSecondary)
                     }
                 }
                 Section(header: Text("选择设备")) {
-                    ForEach(state.peers, id: \.ip) { peer in
-                        Button { if let file = state.file { transfer.send(file, to: peer) } } label: {
-                            Label { TSScrollText(text: peer.displayName, font: TSTheme.menuFont) } icon: { Image(systemName: peer.deviceSymbol) }
-                                .font(TSTheme.menuFont)
+                    ForEach(state.peers, id: \.nodeID) { peer in
+                        Button { transfer.send(state.files, to: peer, staged: state.staging) } label: {
+                            TSFilePeerLabel(peer: peer).font(TSTheme.menuFont)
                         }
-                            .accessibilityLabel(peer.name)
-                            .disabled(transfer.busy || state.file == nil)
+                        .disabled(!peer.canSend || transfer.busy || state.refreshing || state.files.isEmpty)
                     }
-                    if state.peers.isEmpty { Text("暂无可发送设备").foregroundColor(TSTheme.textSecondary) }
+                    if state.refreshing { ProgressView("正在查找设备") }
+                    else if state.peers.isEmpty && !state.files.isEmpty && state.error == nil {
+                        Text("暂无可发送设备").foregroundColor(TSTheme.textSecondary)
+                    }
                 }
-                if transfer.busy { ProgressView("正在发送") }
                 if let error = state.error { Label(error, systemImage: "exclamationmark.circle").font(TSTheme.detailFont).foregroundColor(TSTheme.warning) }
                 if let message = transfer.message { Text(message).font(TSTheme.detailFont).foregroundColor(TSTheme.textSecondary) }
             }
             .tsList()
+            .refreshable { await state.refresh() }
             .navigationTitle("文件传输")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -132,7 +163,6 @@ struct SharePanel: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
-        .preferredColorScheme(.dark)
-        .tint(TSTheme.primaryLight)
+        .tsthm()
     }
 }

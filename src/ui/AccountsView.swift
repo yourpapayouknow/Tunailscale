@@ -32,7 +32,7 @@ public struct AccountsView: View {
                         viewModel.launchBrowserAuth()
                     }) {
                         Label("浏览器登录", systemImage: "safari")
-                            .font(TSTheme.menuFont).foregroundColor(TSTheme.primaryLight)
+                            .font(TSTheme.menuFont)
                     }
 
                     Button(action: {
@@ -40,7 +40,7 @@ public struct AccountsView: View {
                         showingAuthKeySheet = true
                     }) {
                         Label(TSLocalization.tr("Use an auth key"), systemImage: "key")
-                            .font(TSTheme.menuFont).foregroundColor(TSTheme.textPrimary)
+                            .font(TSTheme.menuFont)
                     }
 
                     Button(action: {
@@ -48,7 +48,7 @@ public struct AccountsView: View {
                         showingServerSheet = true
                     }) {
                         Label(TSLocalization.tr("Use a custom coordination server"), systemImage: "server.rack")
-                            .font(TSTheme.menuFont).foregroundColor(TSTheme.textPrimary)
+                            .font(TSTheme.menuFont)
                     }
                 }
                 .disabled(viewModel.isAuthenticating)
@@ -82,7 +82,6 @@ public struct AccountsView: View {
                                 if account.isActive {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(TSTheme.menuFont)
-                                        .foregroundColor(TSTheme.primaryLight)
                                 }
                             }
                             .accessibilityElement(children: .combine)
@@ -104,10 +103,9 @@ public struct AccountsView: View {
                     }) {
                         HStack {
                             Label(TSLocalization.tr(viewModel.isAddingAccount ? "Cancel Adding Account" : "Add Account..."), systemImage: viewModel.isAddingAccount ? "xmark.circle" : "person.badge.plus")
-                            if viewModel.isAddingAccount { ProgressView().tint(TSTheme.primaryLight) }
+                            if viewModel.isAddingAccount { ProgressView() }
                         }
                         .font(TSTheme.menuFont)
-                        .foregroundColor(TSTheme.primaryLight)
                     }
                     .disabled(viewModel.isAuthenticating)
                 }
@@ -119,7 +117,6 @@ public struct AccountsView: View {
                     }) {
                         Label(TSLocalization.tr("Reauthenticate"), systemImage: "arrow.clockwise.circle")
                             .font(TSTheme.menuFont)
-                            .foregroundColor(TSTheme.primaryLight)
                     }
 
                     Button(action: {
@@ -156,7 +153,6 @@ public struct AccountsView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .tsIcon()
-                        .foregroundColor(TSTheme.primaryLight)
                 }
                 .accessibilityLabel("登录选项")
                 .disabled(viewModel.isAddingAccount || viewModel.isAuthenticating)
@@ -203,7 +199,6 @@ public struct AccountsView: View {
                 }
             }
             .navigationViewStyle(StackNavigationViewStyle())
-            .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showingServerSheet) {
             NavigationView {
@@ -247,7 +242,6 @@ public struct AccountsView: View {
                 }
             }
             .navigationViewStyle(StackNavigationViewStyle())
-            .preferredColorScheme(.dark)
         }
         .actionSheet(isPresented: $showingLogoutConfirm) {
             ActionSheet(

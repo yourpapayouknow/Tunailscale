@@ -25,7 +25,7 @@ public struct AboutView: View {
                         .font(.title3.weight(.semibold))
                         .foregroundColor(TSTheme.textPrimary)
 
-                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0")
+                    Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0"))
                         .font(TSTheme.detailFont)
                         .foregroundColor(TSTheme.textSecondary)
                 }
@@ -53,7 +53,7 @@ public struct AboutView: View {
                 }
                 Link(destination: URL(string: "https://github.com/yourpapayouknow/Tunailscale")!) {
                     HStack(spacing: 14) {
-                        Image(systemName: "chevron.left.forwardslash.chevron.right").foregroundColor(TSTheme.primaryLight)
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
                             .frame(width: 44)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("项目仓库").font(TSTheme.menuFont).foregroundColor(TSTheme.textPrimary)
@@ -134,7 +134,6 @@ public struct AboutView: View {
         .labelStyle(TSRowLabelStyle())
         .navigationTitle("关于Tunailscale")
         .navigationBarTitleDisplayMode(.inline)
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -156,7 +155,7 @@ public struct LogViewerSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
         }
-        .background(Color.black)
+        .background(TSTheme.background)
         .navigationTitle("运行日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

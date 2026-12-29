@@ -1,5 +1,7 @@
 #!/bin/zsh
 set -e
+# 保证安装后的应用可以遍历包目录并读取清单和资源。
+umask 022
 cd "${0:A:h}"
 [[ ! -L build && ! -L build/Payload ]] || { print -u2 'Refusing linked build directory'; exit 1; }
 
@@ -75,7 +77,8 @@ xcrun --sdk iphoneos swiftc \
     src/ui/TSViewModel.swift \
     src/ui/SettingsView.swift \
     src/ui/AccountsView.swift \
-    src/ui/TSFileTransfer.swift \
+    src/ui/TSDropBatch.swift src/ui/TSDropCard.swift \
+    src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift \
     src/ui/FilesView.swift \
     src/ui/DnsSettingsView.swift \
     src/ui/AboutView.swift \
@@ -89,6 +92,16 @@ xcrun --sdk iphoneos swiftc \
     -Xlinker -lobjc \
     -o build/Payload/TSNativeTailscale.app/TSNativeTailscale
 
+# 独立构建系统收件窗口，窗口托管权限只授予该进程。
+xcrun --sdk iphoneos clang -isysroot "${SDK_PATH}" -target arm64-apple-ios15.0 \
+    -O2 -Wall -Wextra -Werror -fobjc-arc -c src/app/TSDropHUD.m -o build/TSDropHUD.o
+xcrun --sdk iphoneos swiftc -target arm64-apple-ios15.0 -sdk "${SDK_PATH}" -O -parse-as-library \
+    -import-objc-header src/app/TSDropHead.h build/TSDropHUD.o build/SpawnRoot.o build/TSLocalAPI.o \
+    src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift \
+    src/ui/TSTheme.swift src/ui/TSLocalization.swift src/ui/TSDropBatch.swift src/ui/TSDropCard.swift \
+    src/app/TSDropMonitor.swift -framework UIKit -framework SwiftUI -framework Foundation \
+    -o build/Payload/TSNativeTailscale.app/tsdrop-hud
+
 # 构建真正的系统分享扩展，与主 App 复用账户和流式传输实现
 SHARE_DIR="build/Payload/TSNativeTailscale.app/PlugIns/TSFileShare.appex"
 mkdir -p "${SHARE_DIR}"
@@ -97,8 +110,8 @@ xcrun --sdk iphoneos swiftc \
     -application-extension -parse-as-library -module-name TSFileShare \
     -import-objc-header src/ui/TSBridge-Header.h \
     build/SpawnRoot.o build/TSLocalAPI.o \
-    src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSFileTransfer.swift \
-    src/ui/TSTheme.swift src/ui/TSLocalization.swift src/share/ShareController.swift \
+    src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift \
+    src/ui/TSTheme.swift src/ui/TSLocalization.swift src/ui/TSDropBatch.swift src/share/ShareController.swift \
     -framework UIKit -framework SwiftUI -framework Foundation \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -o "${SHARE_DIR}/TSFileShare"
@@ -110,7 +123,7 @@ cp src/app/Info.plist build/Payload/TSNativeTailscale.app/Info.plist
 cp THIRD_PARTY_NOTICES.md build/Payload/TSNativeTailscale.app/
 cp -R licenses build/Payload/TSNativeTailscale.app/
 # 将构建时间和传输源码指纹写入主 App 与分享扩展。
-TS_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(shasum -a 256 src/ui/TSFileTransfer.swift | cut -c 1-12)"
+TS_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(cat src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift | shasum -a 256 | cut -c 1-12)"
 for TS_BUILD_INFO in build/Payload/TSNativeTailscale.app/Info.plist "${SHARE_DIR}/Info.plist"; do
     /usr/libexec/PlistBuddy -c "Add :TSBuildID string ${TS_BUILD_ID}" "${TS_BUILD_INFO}"
 done
@@ -126,6 +139,7 @@ chmod 755 dist/tsnativeprobe-cli
 
 echo "=== [7/8] Signing All Mach-O Binaries and Sealing App Bundle ==="
 "${LDID_BIN}" -Sentitlements/helper.plist build/Payload/TSNativeTailscale.app/tsprobe-helper
+"${LDID_BIN}" -Sentitlements/drop.plist build/Payload/TSNativeTailscale.app/tsdrop-hud
 "${LDID_BIN}" -Sentitlements/helper.plist build/Payload/TSNativeTailscale.app/tailscaled
 "${LDID_BIN}" -Sentitlements/helper.plist build/Payload/TSNativeTailscale.app/tailscale
 "${LDID_BIN}" -Sentitlements/helper.plist dist/tsnativeprobe-cli
@@ -141,11 +155,13 @@ codesign --verify --strict "${SHARE_DIR}"
 echo "=== [8/8] Packaging Tunailscale.tipa ==="
 rm -f dist/Tunailscale.tipa
 (cd build && zip -r -9 ../dist/Tunailscale.tipa Payload)
-# 保留既有测试下载地址，正式发布使用Tunailscale.tipa
+# 从主应用数字版本生成带 v 的交付名，保留两个既有下载地址。
+TS_RELEASE="Tunailscale-v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' src/app/Info.plist).tipa"
+ln -f dist/Tunailscale.tipa "dist/${TS_RELEASE}"
 cp dist/Tunailscale.tipa dist/TSNativeTailscale.tipa
 
 echo "Computing SHA-256 checksums..."
-(cd dist && shasum -a 256 Tunailscale.tipa TSNativeTailscale.tipa tsnativeprobe-cli > SHA256SUMS.txt)
+(cd dist && shasum -a 256 "${TS_RELEASE}" Tunailscale.tipa TSNativeTailscale.tipa tsnativeprobe-cli > SHA256SUMS.txt)
 
 echo "=== Build Complete ==="
 cat dist/SHA256SUMS.txt

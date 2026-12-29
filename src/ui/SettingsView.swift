@@ -45,7 +45,6 @@ public struct SettingsView: View {
                         }) {
                             Label("管理控制台", systemImage: "arrow.up.right.square")
                                 .font(TSTheme.menuFont)
-                                .foregroundColor(TSTheme.primaryLight)
                         }
                     }
                 }
@@ -90,12 +89,10 @@ public struct SettingsView: View {
                     } label: {
                         Label(TSLocalization.tr("Done"), systemImage: "xmark").tsIcon()
                     }
-                    .foregroundColor(TSTheme.primaryLight)
                 }
             }
         }
         .navigationViewStyle(StackNavigationViewStyle()) // 适配 iPad 平板
-        .preferredColorScheme(.dark)
         .confirmationDialog("停止后台服务？", isPresented: $confirmingStop, titleVisibility: .visible) {
             Button("停止服务", role: .destructive) { viewModel.killAllDaemons() }
             Button("取消", role: .cancel) {}

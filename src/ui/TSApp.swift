@@ -11,7 +11,7 @@ import SwiftUI
 struct TSApp: App {
     var body: some Scene {
         WindowGroup {
-            HomeView()
+            HomeView().tsthm()
         }
     }
 }

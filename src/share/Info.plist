@@ -6,8 +6,8 @@
     <key>CFBundleName</key><string>TSFileShare</string>
     <key>CFBundleDisplayName</key><string>Tailscale文件传输</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>1.1.0</string>
     <key>MinimumOSVersion</key><string>15.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -18,10 +18,10 @@
         <key>NSExtensionPrincipalClass</key><string>ShareController</string>
         <key>NSExtensionAttributes</key><dict>
             <key>NSExtensionActivationRule</key><dict>
-                <key>NSExtensionActivationSupportsAttachmentsWithMaxCount</key><integer>1</integer>
-                <key>NSExtensionActivationSupportsFileWithMaxCount</key><integer>1</integer>
-                <key>NSExtensionActivationSupportsImageWithMaxCount</key><integer>1</integer>
-                <key>NSExtensionActivationSupportsMovieWithMaxCount</key><integer>1</integer>
+                <key>NSExtensionActivationSupportsAttachmentsWithMaxCount</key><integer>2147483647</integer>
+                <key>NSExtensionActivationSupportsFileWithMaxCount</key><integer>2147483647</integer>
+                <key>NSExtensionActivationSupportsImageWithMaxCount</key><integer>2147483647</integer>
+                <key>NSExtensionActivationSupportsMovieWithMaxCount</key><integer>2147483647</integer>
             </dict>
         </dict>
     </dict>
