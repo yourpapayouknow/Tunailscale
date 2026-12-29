@@ -7,6 +7,8 @@
     <key>com.apple.private.MobileContainerManager.allowed</key><true/>
     <key>com.apple.private.security.container-manager</key><true/>
     <key>com.apple.frontboard.launchapplications</key><true/>
+    <key>com.apple.Pasteboard.background-access</key><true/>
+    <key>com.apple.Pasteboard.paste-unchecked</key><true/>
     <key>com.apple.security.application-groups</key>
     <array><string>group.com.iwmei.tunailscale</string></array>
     <key>com.apple.QuartzCore.displayable-context</key><true/>

@@ -16,6 +16,11 @@ echo "PASS: application and helper container access entitlements"
 python3 -B tests/test_ui.py
 python3 -B tests/test_release.py
 
+# 本机隔离验证剪贴板 wire 协议，不读取系统剪贴板或连接 Tailnet。
+mkdir -p build/test-viewmodel
+xcrun swiftc -parse-as-library src/ui/TSClipHead.swift tests/test_clipboard.swift -o build/test-viewmodel/test_clipboard
+build/test-viewmodel/test_clipboard
+
 # 导出必须保留完整日志，界面截断不能影响导出文件
 mkdir -p build/test-viewmodel
 xcrun swiftc -parse-as-library src/ui/TSLogs.swift tests/test_logs.swift -o build/test-viewmodel/test_logs

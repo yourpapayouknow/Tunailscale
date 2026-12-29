@@ -6,6 +6,7 @@ import SwiftUI
 final class TSDropMonitor {
     private let window: UIWindow
     private let transfer: TSFileTransfer
+    private let clips = TSClipMonitor()
     private var pending: TSDropBatch?
     private var muted: Set<TSDropFile> = []
     private var mutedID: String?
@@ -28,9 +29,13 @@ final class TSDropMonitor {
                 if monitor == nil {
                     let instance = TSDropMonitor(window)
                     monitor = instance
+                    instance.clips.start()
                     Task { await instance.mntr() }
+                } else if unlocked { monitor?.clips.reload() }
+                if !unlocked {
+                    monitor?.clips.pause(clear: false)
+                    monitor?.hd()
                 }
-                if !unlocked { monitor?.hd() }
             }
         }
         exit(result)

@@ -60,6 +60,10 @@ public struct SettingsView: View {
                         Label("文件传输", systemImage: "arrow.up.arrow.down")
                             .font(TSTheme.menuFont).foregroundColor(TSTheme.textPrimary)
                     }
+                    NavigationLink(destination: TSClipView(viewModel: viewModel)) {
+                        Label(TSLocalization.tr("Clipboard"), systemImage: "doc.on.clipboard")
+                            .font(TSTheme.menuFont).foregroundColor(TSTheme.textPrimary)
+                    }
                     NavigationLink(destination: AboutView()) {
                         Label(TSLocalization.tr("About Tailscale"), systemImage: "info.circle")
                                 .font(TSTheme.menuFont)

@@ -75,6 +75,7 @@ xcrun --sdk iphoneos swiftc \
     src/ui/TSAccount.swift \
     src/ui/TSShareState.swift \
     src/ui/TSViewModel.swift \
+    src/ui/TSClipHead.swift src/ui/TSClipState.swift src/ui/TSClipView.swift \
     src/ui/SettingsView.swift \
     src/ui/AccountsView.swift \
     src/ui/TSDropBatch.swift src/ui/TSDropCard.swift \
@@ -99,6 +100,7 @@ xcrun --sdk iphoneos swiftc -target arm64-apple-ios15.0 -sdk "${SDK_PATH}" -O -p
     -import-objc-header src/app/TSDropHead.h build/TSDropHUD.o build/SpawnRoot.o build/TSLocalAPI.o \
     src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift \
     src/ui/TSTheme.swift src/ui/TSLocalization.swift src/ui/TSDropBatch.swift src/ui/TSDropCard.swift \
+    src/ui/TSClipHead.swift src/ui/TSClipState.swift src/app/TSClipMesh.swift src/app/TSClipMonitor.swift \
     src/app/TSDropMonitor.swift -framework UIKit -framework SwiftUI -framework Foundation \
     -o build/Payload/TSNativeTailscale.app/tsdrop-hud
 
@@ -122,8 +124,8 @@ echo "=== [6/8] Copying Info.plist, App Icons, and Setting Executable Permission
 cp src/app/Info.plist build/Payload/TSNativeTailscale.app/Info.plist
 cp THIRD_PARTY_NOTICES.md build/Payload/TSNativeTailscale.app/
 cp -R licenses build/Payload/TSNativeTailscale.app/
-# 将构建时间和传输源码指纹写入主 App 与分享扩展。
-TS_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(cat src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift | shasum -a 256 | cut -c 1-12)"
+# 将构建时间和传输、剪贴板源码指纹写入主 App 与分享扩展。
+TS_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(cat src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift src/ui/TSClipHead.swift src/ui/TSClipState.swift src/ui/TSClipView.swift src/app/TSClipMesh.swift src/app/TSClipMonitor.swift entitlements/drop.plist | shasum -a 256 | cut -c 1-12)"
 for TS_BUILD_INFO in build/Payload/TSNativeTailscale.app/Info.plist "${SHARE_DIR}/Info.plist"; do
     /usr/libexec/PlistBuddy -c "Add :TSBuildID string ${TS_BUILD_ID}" "${TS_BUILD_INFO}"
 done

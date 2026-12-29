@@ -129,26 +129,7 @@ public struct HomeView: View {
                 if viewModel.isConnected && !viewModel.peers.isEmpty {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(viewModel.orderedPeers, id: \.ip) { peer in
-                            HStack(alignment: .center, spacing: 12) {
-                                Image(systemName: peer.deviceSymbol)
-                                    .font(TSTheme.bodyFont)
-                                    .frame(width: 28, height: 28)
-                                    .foregroundColor(TSTheme.textSecondary)
-                                    .overlay(alignment: .bottomTrailing) {
-                                        Circle().fill(peer.online ? TSTheme.primaryLight : TSTheme.danger)
-                                            .frame(width: 8, height: 8)
-                                            .overlay(Circle().stroke(TSTheme.background, lineWidth: 1))
-                                    }
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    TSScrollText(text: peer.displayName)
-                                        .foregroundColor(peer.online ? TSTheme.textPrimary : TSTheme.textSecondary)
-                                    TSIPText(address: peer.ip, color: peer.online ? TSTheme.accent : TSTheme.textSecondary)
-                                }
-                            }
-                            .frame(minHeight: 48)
-                            .accessibilityElement(children: .combine)
-                            .accessibilityValue(TSLocalization.tr(peer.online ? "Online" : "Offline"))
+                            TSPeerRow(peer: peer)
                             .padding(.horizontal, TSTheme.margin)
                             .padding(.vertical, 4)
                         }
@@ -204,5 +185,32 @@ public struct HomeView: View {
     @MainActor private func shwrcvd() async {
         guard phase == .active, let directory = viewModel.fileTransfer.tkrcvd(for: viewModel.activeAccount) else { return }
         if !(await TSDropBatch.shwfls(directory)) { viewModel.fileTransfer.message = "请在文件中查看下载" }
+    }
+}
+
+// 主页与剪贴板页共用设备名称、地址和在线指示。
+struct TSPeerRow: View {
+    let peer: TSTailscalePeer
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: peer.deviceSymbol)
+                .font(TSTheme.bodyFont)
+                .frame(width: 28, height: 28)
+                .foregroundColor(TSTheme.textSecondary)
+                .overlay(alignment: .bottomTrailing) {
+                    Circle().fill(peer.online ? TSTheme.primaryLight : TSTheme.danger)
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(TSTheme.background, lineWidth: 1))
+                }
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                TSScrollText(text: peer.displayName)
+                    .foregroundColor(peer.online ? TSTheme.textPrimary : TSTheme.textSecondary)
+                TSIPText(address: peer.ip, color: peer.online ? TSTheme.accent : TSTheme.textSecondary)
+            }
+        }
+        .frame(minHeight: 48)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(TSLocalization.tr(peer.online ? "Online" : "Offline"))
     }
 }
