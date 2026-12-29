@@ -25,7 +25,7 @@ public struct AboutView: View {
                         .font(.title3.weight(.semibold))
                         .foregroundColor(TSTheme.textPrimary)
 
-                    Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.1"))
+                    Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.2"))
                         .font(TSTheme.detailFont)
                         .foregroundColor(TSTheme.textSecondary)
                 }

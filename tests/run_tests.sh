@@ -21,6 +21,8 @@ mkdir -p build/test-viewmodel
 xcrun swiftc -parse-as-library src/ui/TSClipHead.swift tests/test_clipboard.swift -o build/test-viewmodel/test_clipboard
 build/test-viewmodel/test_clipboard
 xcrun swiftc -parse-as-library src/ui/TSLocalFilePut.swift tests/test_local_file_put.swift -o build/test-viewmodel/test_local_file_put
+xcrun swiftc -parse-as-library src/share/TSShareImage.swift tests/test_share_image.swift -o build/test-viewmodel/test_share_image
+build/test-viewmodel/test_share_image
 build/test-viewmodel/test_local_file_put
 
 # 导出必须保留完整日志，界面截断不能影响导出文件

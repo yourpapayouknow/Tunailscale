@@ -18,8 +18,8 @@ assert app["CFBundleDisplayName"] == "Tunailscale"
 # 系统快速查看跟随应用支持的中英文。
 assert {"en", "zh-Hans"} <= set(app.get("CFBundleLocalizations", []))
 assert share["CFBundleIdentifier"] == f"{bundle}.share"
-assert app["CFBundleShortVersionString"] == share["CFBundleShortVersionString"] == "1.2.1"
-assert app["CFBundleVersion"] == share["CFBundleVersion"] == "6"
+assert app["CFBundleShortVersionString"] == share["CFBundleShortVersionString"] == "1.2.2"
+assert app["CFBundleVersion"] == share["CFBundleVersion"] == "8"
 core_build = (ROOT / "build_tailscaled.sh").read_text(encoding="utf-8")
 assert 'export GOTOOLCHAIN=go1.27.3' in core_build
 assert 'b83f28ebfbd9f86c2543e30e9dcf035a417dce1e' in core_build

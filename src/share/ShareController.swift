@@ -45,21 +45,109 @@ final class ShareController: UIViewController {
 
     // 在提供方回收临时文件前完成复制，遇到重名保留两份。
     nonisolated private static func stg(_ provider: NSItemProvider, in staging: URL) async throws -> URL {
+        let types = TSShareImage.candidates(provider.registeredTypeIdentifiers)
+        let image = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) || !types.isEmpty
+        var imageFile = image
+        // 文件 URL 优先保留原文件，但先验证图片内容；截图 URL 有时指向 bplist 标注归档。
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            do {
+                return try await withCheckedThrowingContinuation { result in
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+                        do {
+                            if let error { throw error }
+                            guard let url = item as? URL else { throw TSShareState.failure("无法读取分享文件") }
+                            result.resume(returning: try copy(url, in: staging, image: image || TSShareImage.isRasterName(url.lastPathComponent)))
+                        } catch { result.resume(throwing: error) }
+                    }
+                }
+            } catch {
+                guard image || provider.canLoadObject(ofClass: UIImage.self) else { throw error }
+                imageFile = true
+            }
+        }
+        if imageFile {
+            // 优先请求实际公开编码，而不是注册顺序中任意 conform .data 的表示。
+            for type in types {
+                do { return try await representation(provider, type: type, in: staging, image: true) }
+                catch { try Task.checkCancellation() }
+            }
+            if provider.canLoadObject(ofClass: UIImage.self) {
+                let filename = TSShareImage.name(provider.suggestedName, extension: "png")
+                return try await withCheckedThrowingContinuation { result in
+                    provider.loadObject(ofClass: UIImage.self) { object, error in
+                        do {
+                            if let error { throw error }
+                            guard let image = object as? UIImage, let data = image.pngData() else {
+                                throw TSShareState.failure("无法读取分享图片")
+                            }
+                            result.resume(returning: try stagePNG(data, name: filename, in: staging))
+                        } catch { result.resume(throwing: error) }
+                    }
+                }
+            }
+            throw TSShareState.failure("无法读取有效的分享图片")
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier) {
+            return try await representation(provider, type: UTType.folder.identifier, in: staging, image: false)
+        }
+        if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .data) == true }) {
+            return try await representation(provider, type: type, in: staging, image: false)
+        }
+        throw TSShareState.failure("请选择文件")
+    }
+
+    nonisolated private static func representation(_ provider: NSItemProvider, type: String, in staging: URL, image: Bool) async throws -> URL {
         try await withCheckedThrowingContinuation { result in
-            let delivered: @Sendable (URL?, Error?) -> Void = { url, error in
+            provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
                 do {
                     if let error { throw error }
                     guard let url else { throw TSShareState.failure("无法读取分享文件") }
-                    result.resume(returning: try TSFileTransfer.stage(url, in: staging))
+                    result.resume(returning: try copy(url, in: staging, image: image))
                 } catch { result.resume(throwing: error) }
             }
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in delivered(item as? URL, error) }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier) {
-                provider.loadFileRepresentation(forTypeIdentifier: UTType.folder.identifier, completionHandler: delivered)
-            } else if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .data) == true }) {
-                provider.loadFileRepresentation(forTypeIdentifier: type, completionHandler: delivered)
-            } else { result.resume(throwing: TSShareState.failure("请选择文件")) }
+        }
+    }
+
+    // 在系统回调结束前完成暂存；只有 ImageIO 识别的图像才能使用相应后缀。
+    nonisolated private static func copy(_ url: URL, in staging: URL, image: Bool) throws -> URL {
+        if image || TSShareImage.isRasterName(url.lastPathComponent) {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            if try TSShareImage.isArchive(url) {
+                // 截屏编辑器可能通过 fileURL 或 public.png 返回安全归档的 UIImage。
+                // 只允许 UIKit UIImage 根对象解档，绝不把归档原字节交给文件发送器。
+                guard try TSFileTransfer.bts(url) <= 64 * 1024 * 1024,
+                      let object = try NSKeyedUnarchiver.unarchivedObject(ofClass: UIImage.self, from: Data(contentsOf: url)),
+                      let png = object.pngData() else { throw TSShareState.failure("无法读取分享图片") }
+                return try stagePNG(png, name: TSShareImage.name(url.lastPathComponent, extension: "png"), in: staging)
+            }
+            let name = try TSShareImage.filename(url)
+            return try stageImage(url, name: name, in: staging)
+        }
+        return try TSFileTransfer.stage(url, in: staging)
+    }
+
+    nonisolated private static func stagePNG(_ data: Data, name: String, in staging: URL) throws -> URL {
+        let folder = staging.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent(name)
+        try data.write(to: file, options: .atomic)
+        return try stageImage(file, name: name, in: staging)
+    }
+
+    // 校验即将发送的副本，而非只校验提供方临时 URL；拒绝格式与后缀不符的任何文件。
+    nonisolated private static func stageImage(_ url: URL, name: String, in staging: URL) throws -> URL {
+        let result = try TSFileTransfer.stage(url, in: staging, name: name)
+        do {
+            guard try TSShareImage.filename(result) == result.lastPathComponent else {
+                throw TSShareState.failure("分享图片格式不符")
+            }
+            TSLogs.trace("share image verified format=\(result.pathExtension) bytes=\(try TSFileTransfer.bts(result)) build=\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?")", in: nil)
+            return result
+        } catch {
+            try? FileManager.default.removeItem(at: result)
+            throw error
         }
     }
 

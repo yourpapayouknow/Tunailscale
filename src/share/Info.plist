@@ -6,8 +6,8 @@
     <key>CFBundleName</key><string>TSFileShare</string>
     <key>CFBundleDisplayName</key><string>Tailscale文件传输</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleVersion</key><string>6</string>
-    <key>CFBundleShortVersionString</key><string>1.2.1</string>
+    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleShortVersionString</key><string>1.2.2</string>
     <key>MinimumOSVersion</key><string>15.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>

@@ -20,7 +20,7 @@ xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios15.0-simulator -sdk "$
     src/ui/TSShareState.swift src/ui/TSViewModel.swift src/ui/SettingsView.swift src/ui/AccountsView.swift \
     src/ui/TSClipHead.swift src/ui/TSClipState.swift src/ui/TSClipView.swift \
     src/ui/TSDropBatch.swift src/ui/TSDropCard.swift src/ui/TSFileTransfer.swift src/ui/TSLocalFilePut.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift src/ui/FilesView.swift src/ui/DnsSettingsView.swift src/ui/AboutView.swift \
-    src/ui/HomeView.swift src/share/ShareController.swift tests/ui_snapshots.swift \
+    src/ui/HomeView.swift src/share/TSShareImage.swift src/share/ShareController.swift tests/ui_snapshots.swift \
     -framework UIKit -framework SwiftUI -framework Foundation -framework AuthenticationServices -framework QuickLook \
     -o "${ts_ui_app}/UIAudit"
 cp tests/ui_snapshots.plist "${ts_ui_app}/Info.plist"

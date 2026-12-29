@@ -64,7 +64,7 @@ extension TSFileTransfer {
     }
 
     // 在安全作用域内完成读取，单独选中的文件夹直接生成 ZIP。
-    nonisolated static func stage(_ source: URL, in folder: URL, zipIn workspace: URL? = nil) throws -> URL {
+    nonisolated static func stage(_ source: URL, in folder: URL, zipIn workspace: URL? = nil, name: String? = nil) throws -> URL {
         try Task.checkCancellation()
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
@@ -73,7 +73,7 @@ extension TSFileTransfer {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try spc(item.bytes, at: folder)
         try Task.checkCancellation()
-        return try plc(source, in: folder, move: false)
+        return try plc(source, in: folder, move: false, name: name)
     }
 
     // 保留文件夹名，对超长名称使用短文件名。
@@ -137,8 +137,10 @@ extension TSFileTransfer {
     }
 
     // 分发副本和接收落盘均在重名时递增序号，不覆盖原文件。
-    nonisolated static func plc(_ file: URL, in folder: URL, move: Bool) throws -> URL {
-        var candidate = folder.appendingPathComponent(file.lastPathComponent)
+    nonisolated static func plc(_ file: URL, in folder: URL, move: Bool, name: String? = nil) throws -> URL {
+        let filename = name ?? file.lastPathComponent
+        let named = URL(fileURLWithPath: filename)
+        var candidate = folder.appendingPathComponent(filename)
         var index = 1
         while true {
             do {
@@ -146,8 +148,8 @@ extension TSFileTransfer {
                 else { try FileManager.default.copyItem(at: file, to: candidate) }
                 return candidate
             } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
-                let suffix = file.pathExtension.isEmpty ? "" : ".\(file.pathExtension)"
-                candidate = folder.appendingPathComponent("\(file.deletingPathExtension().lastPathComponent) (\(index))\(suffix)")
+                let suffix = named.pathExtension.isEmpty ? "" : ".\(named.pathExtension)"
+                candidate = folder.appendingPathComponent("\(named.deletingPathExtension().lastPathComponent) (\(index))\(suffix)")
                 index += 1
             }
         }

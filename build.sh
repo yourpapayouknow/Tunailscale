@@ -113,7 +113,7 @@ xcrun --sdk iphoneos swiftc \
     -import-objc-header src/ui/TSBridge-Header.h \
     build/SpawnRoot.o build/TSLocalAPI.o \
     src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSFileTransfer.swift src/ui/TSLocalFilePut.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift \
-    src/ui/TSTheme.swift src/ui/TSLocalization.swift src/ui/TSDropBatch.swift src/share/ShareController.swift \
+    src/ui/TSTheme.swift src/ui/TSLocalization.swift src/ui/TSDropBatch.swift src/share/TSShareImage.swift src/share/ShareController.swift \
     -framework UIKit -framework SwiftUI -framework Foundation \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -o "${SHARE_DIR}/TSFileShare"
@@ -125,7 +125,7 @@ cp src/app/Info.plist build/Payload/TSNativeTailscale.app/Info.plist
 cp THIRD_PARTY_NOTICES.md build/Payload/TSNativeTailscale.app/
 cp -R licenses build/Payload/TSNativeTailscale.app/
 # 将构建时间和传输、剪贴板源码指纹写入主 App 与分享扩展。
-TS_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(cat src/ui/TSFileTransfer.swift src/ui/TSLocalFilePut.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift src/ui/TSClipHead.swift src/ui/TSClipState.swift src/ui/TSClipView.swift src/app/TSClipMesh.swift src/app/TSClipMonitor.swift entitlements/drop.plist | shasum -a 256 | cut -c 1-12)"
+TS_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(cat src/share/TSShareImage.swift src/share/ShareController.swift src/ui/TSFileTransfer.swift src/ui/TSLocalFilePut.swift src/ui/TSFilePayload.swift src/ui/TSFileControls.swift src/ui/TSClipHead.swift src/ui/TSClipState.swift src/ui/TSClipView.swift src/app/TSClipMesh.swift src/app/TSClipMonitor.swift entitlements/drop.plist | shasum -a 256 | cut -c 1-12)"
 for TS_BUILD_INFO in build/Payload/TSNativeTailscale.app/Info.plist "${SHARE_DIR}/Info.plist"; do
     /usr/libexec/PlistBuddy -c "Add :TSBuildID string ${TS_BUILD_ID}" "${TS_BUILD_INFO}"
 done
