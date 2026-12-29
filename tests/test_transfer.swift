@@ -10,26 +10,33 @@ final class TSTailscalePeer {
     var peerAPIURLs = ["http://[fd7a:115c:a1e0::2]:1234"]
 }
 
-// 原生 URLSession 使用受控 HTTP 回包，不替代任务取消和账户验证
-final class TransferProtocol: URLProtocol {
+// 受控 LocalAPI 回包，不替代任务取消、真实文件准备和账户验证。
+final class TransferProtocol: TSFilePutOperation {
     static var received: URLRequest?
     static var status = 200
     static var hold = false
     static var failure: URLError.Code?
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
+    let request: URLRequest
+    let result: (TSFilePutResult) -> Void
+    private var ended = false
+    static let factory: TSFilePutFactory = { socket, peer, file, bytes, _, completion in
+        assert(socket == "/tmp/pinned-file.sock")
+        var req = URLRequest(url: URL(string: "http://local-tailscaled.sock" + TSLocalFilePut.path(peer: peer, name: file.lastPathComponent)!)!)
+        req.httpMethod = "PUT"
+        req.setValue(String(bytes), forHTTPHeaderField: "Content-Length")
+        return TransferProtocol(request: req, result: completion)
+    }
+    init(request: URLRequest, result: @escaping (TSFilePutResult) -> Void) {
+        self.request = request; self.result = result
+    }
+    func start() {
         Self.received = request
         guard !Self.hold else { return }
-        if let failure = Self.failure {
-            client?.urlProtocol(self, didFailWithError: URLError(failure))
-            return
-        }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: "HTTP/1.1", headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("{}".utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        if Self.failure != nil { finish(.unconfirmed) }
+        else { finish(.response(Self.status, Data("{}".utf8))) }
     }
-    override func stopLoading() {}
+    func cancel() { finish(.cancelled) }
+    private func finish(_ value: TSFilePutResult) { guard !ended else { return }; ended = true; result(value) }
 }
 final class TSTailscaleProfile {
     var profileId = "one"
@@ -92,9 +99,7 @@ struct TransferTests {
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
         let account = TSAccountItem(name: "test", isActive: true, profileId: "one", nodeID: "node-one")
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [TransferProtocol.self]
-        let transfer = TSFileTransfer(executable: "/test/tailscale", configuration: configuration)
+        let transfer = TSFileTransfer(executable: "/test/tailscale", putFactory: TransferProtocol.factory)
         transfer.configure(account: account, socketPath: "/tmp/pinned-file.sock", downloads: root)
         let directory = transfer.directory!
         assert(directory.lastPathComponent.count == 64)
@@ -243,7 +248,7 @@ struct TransferTests {
         }
         assert(SpawnRoot.arguments == beforeSend, "Native send launched a CLI process")
         assert(TransferProtocol.received?.httpMethod == "PUT")
-        assert(TransferProtocol.received?.url?.absoluteString == "http://[fd7a:115c:a1e0::2]:1234/v0/put/transfer.log")
+        assert(TransferProtocol.received?.url?.absoluteString == "http://local-tailscaled.sock/localapi/v0/file-put/target-1/transfer.log")
         assert(TransferProtocol.received?.value(forHTTPHeaderField: "Content-Length") == "8")
         // 文件页重新进入不能取消正在发送的任务。
         transfer.configure(account: account, socketPath: state.socket, downloads: root)
@@ -347,7 +352,7 @@ struct TransferTests {
         try Data("modified after failure".utf8).write(to: source)
         transfer.rtry()
         for _ in 0..<200 { if !transfer.busy { break }; try await Task.sleep(nanoseconds: 10_000_000) }
-        assert(TransferProtocol.received?.url?.port == 7777 && transfer.retryName == nil)
+        assert(TransferProtocol.received?.url?.path == "/localapi/v0/file-put/target-1/transfer.log" && transfer.retryName == nil)
         assert(TransferProtocol.received?.value(forHTTPHeaderField: "Content-Length") == "8")
         try Data("original".utf8).write(to: source)
         let previousUpload = TransferProtocol.received?.url
@@ -357,7 +362,7 @@ struct TransferTests {
         assert(TransferProtocol.received?.url == previousUpload)
         peer.peerAPIURLs = ["http://[fd7a:115c:a1e0::2]:1234"]
         TransferProtocol.status = 200
-        let shareTransfer = TSFileTransfer(executable: "/forbidden", configuration: configuration)
+        let shareTransfer = TSFileTransfer(executable: "/forbidden", putFactory: TransferProtocol.factory)
         shareTransfer.configure(account: account, socketPath: "/tmp/pinned-file.sock")
         assert(shareTransfer.directory == nil && shareTransfer.files.isEmpty && shareTransfer.message == nil)
         shareTransfer.send([source], to: peer)

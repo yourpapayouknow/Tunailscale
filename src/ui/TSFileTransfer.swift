@@ -68,8 +68,8 @@ final class TSFileTransfer: ObservableObject {
     private var retryFolder: URL?
     private var batch: TSDropBatch?
     private(set) var resolved = false
-    private let session: URLSession
-    private var upload: URLSessionUploadTask?
+    private let putFactory: TSFilePutFactory
+    private var upload: TSFilePutOperation?
     private var packing: Task<Void, Never>?
     private var cancelling = false
     // 重试持有已准备好的唯一副本，工作目录与每次请求的日志目录分开回收。
@@ -88,13 +88,12 @@ final class TSFileTransfer: ObservableObject {
     }
     var unconfirmed: Bool { failed?.unconfirmed == true }
 
-    // 注入测试二进制；正式运行始终使用包内 CLI
-    init(executable: String = Bundle.main.bundleURL.appendingPathComponent("tailscale").path, configuration: URLSessionConfiguration = .ephemeral) {
+    // 接收仍使用包内 CLI，发送由固定账户的 daemon LocalAPI 流式处理。
+    init(executable: String = Bundle.main.bundleURL.appendingPathComponent("tailscale").path, putFactory: @escaping TSFilePutFactory = { socket, peer, file, bytes, progress, completion in
+        TSLocalFilePut(socket: socket, peer: peer, file: file, bytes: bytes, progress: progress, completion: completion)
+    }) {
         self.executable = executable
-        configuration.connectionProxyDictionary = [:]
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        session = URLSession(configuration: configuration, delegate: TSNoRedirect(), delegateQueue: nil)
+        self.putFactory = putFactory
     }
 
     // 为每个原生账户分配稳定目录，不把邮件地址或密钥用作路径
@@ -349,38 +348,40 @@ final class TSFileTransfer: ObservableObject {
                 throw TSShareState.failure("原设备不可用")
             }
             guard peer.online else { throw TSShareState.failure("设备离线") }
-            guard let base = peer.dropURL else { throw TSShareState.failure("接收地址无效") }
+            guard peer.dropURL != nil else { throw TSShareState.failure("接收地址无效") }
             guard (try? Self.bts(prepared.file)) == prepared.bytes else {
                 self.finish("副本已失效，请重新选择")
                 return
             }
-            self.put(prepared, base: base, token: token)
+            self.put(prepared, token: token)
         }
     }
 
-    // 从磁盘上传，只有 HTTP 200 才表示对端已接收。
-    private func put(_ prepared: Upload, base: URL, token: URL) {
-        var request = URLRequest(url: base.appendingPathComponent("v0/put").appendingPathComponent(prepared.file.lastPathComponent))
-        request.httpMethod = "PUT"
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.setValue(String(prepared.bytes), forHTTPHeaderField: "Content-Length")
-        TSLogs.trace("upload bytes=\(prepared.bytes) target=\(base.host ?? "")", in: job)
-        upload = session.uploadTask(with: request, fromFile: prepared.file) { [self] data, response, error in
-            Task { @MainActor in
-                guard self.job == token else { return }
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                TSLogs.trace("upload HTTP=\(code) error=\(error?.localizedDescription ?? "<none>")", in: self.job)
-                if self.cancelling { self.finish(nil) }
-                else if code == 0, let error = error as? URLError,
-                        error.code == .timedOut || error.code == .networkConnectionLost { self.ncnfrmd() }
-                else if let error { self.finish(error.localizedDescription, keep: true) }
-                else if code == 200 { self.finish("文件传输完成") }
-                else { self.finish("发送失败 (HTTP \(code))\n\(String(decoding: (data ?? Data()).prefix(2000), as: UTF8.self))", keep: true) }
+    // 由固定账户 daemon 解析 stable ID、选路及续传，只有完整 LocalAPI HTTP 200 才确认成功。
+    private func put(_ prepared: Upload, token: URL) {
+        TSLogs.trace("upload via daemon file-put bytes=\(prepared.bytes)", in: job)
+        upload = putFactory(socket, prepared.node, prepared.file, prepared.bytes, { [weak self] bytes in
+            Task { @MainActor [weak self] in
+                guard let self, self.job == token, !self.cancelling else { return }
+                self.progress.smpl(bytes)
             }
-        }
+        }, { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.job == token else { return }
+                if self.cancelling { self.finish(nil); return }
+                switch result {
+                case .response(let code, let data):
+                    TSLogs.trace("upload LocalAPI HTTP=\(code)", in: self.job)
+                    if code == 200 { self.finish("文件传输完成") }
+                    else { self.finish("发送失败 (HTTP \(code))\n\(String(decoding: data.prefix(2000), as: UTF8.self))", keep: true) }
+                case .unconfirmed: self.ncnfrmd()
+                case .failed(let detail): self.finish(detail, keep: true)
+                case .cancelled: self.finish(nil)
+                }
+            }
+        })
         progress = TSFileProgress("正在发送", total: prepared.bytes)
-        tck()
-        upload?.resume()
+        upload?.start()
     }
 
     // 创建任务专属临时目录，取消只能清理自己的副本与日志
@@ -479,10 +480,7 @@ final class TSFileTransfer: ObservableObject {
 
     // 只在主执行器轮询或取消，避免两个 waitpid 争抢同一个子进程
     func poll() {
-        if let upload {
-            progress.smpl(upload.countOfBytesSent)
-            return
-        }
+        if upload != nil { return }
         guard pid > 0 else { return }
         let result = SpawnRoot.pollChild(pid)
         guard result != -EAGAIN else { msr(); return }
@@ -745,14 +743,7 @@ final class TSFileTransfer: ObservableObject {
 
     deinit {
         timer?.invalidate()
-        session.invalidateAndCancel()
+        upload?.cancel()
         if let failed { try? FileManager.default.removeItem(at: failed.folder) }
-    }
-}
-
-// 不允许接收设备将文件上传重定向到其他地址
-private final class TSNoRedirect: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }

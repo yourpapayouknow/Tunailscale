@@ -20,6 +20,8 @@ python3 -B tests/test_release.py
 mkdir -p build/test-viewmodel
 xcrun swiftc -parse-as-library src/ui/TSClipHead.swift tests/test_clipboard.swift -o build/test-viewmodel/test_clipboard
 build/test-viewmodel/test_clipboard
+xcrun swiftc -parse-as-library src/ui/TSLocalFilePut.swift tests/test_local_file_put.swift -o build/test-viewmodel/test_local_file_put
+build/test-viewmodel/test_local_file_put
 
 # 导出必须保留完整日志，界面截断不能影响导出文件
 mkdir -p build/test-viewmodel
@@ -53,7 +55,7 @@ xcrun swiftc -parse-as-library src/ui/TSViewModel.swift src/ui/TSLocalization.sw
 build/test-viewmodel/test_viewmodel
 
 # 真实文件系统验证官方 CLI 包装的账户隔离和数据完整性边界
-xcrun swiftc -parse-as-library src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSDropBatch.swift src/ui/TSFileTransfer.swift src/ui/TSFilePayload.swift \
+xcrun swiftc -parse-as-library src/ui/TSAccount.swift src/ui/TSShareState.swift src/ui/TSLogs.swift src/ui/TSDropBatch.swift src/ui/TSFileTransfer.swift src/ui/TSLocalFilePut.swift src/ui/TSFilePayload.swift \
     tests/test_transfer.swift -o build/test-viewmodel/test_transfer
 build/test-viewmodel/test_transfer
 
