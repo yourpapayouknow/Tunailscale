@@ -3,6 +3,8 @@ set -e
 # 保证安装后的应用可以遍历包目录并读取清单和资源。
 umask 022
 cd "${0:A:h}"
+DIST_DIR="${TS_BUILD_OUTPUT_DIR:-${PWD}/dist}"
+DIST_DIR="${DIST_DIR:A}"
 [[ ! -L build && ! -L build/Payload ]] || { print -u2 'Refusing linked build directory'; exit 1; }
 
 # 从矢量母版生成所有平台图标。
@@ -25,7 +27,7 @@ fi
 # 清理旧 Payload 确保打包结构绝对纯净
 rm -rf build/Payload
 mkdir -p build/Payload/TSNativeTailscale.app
-mkdir -p dist
+mkdir -p "${DIST_DIR}"
 
 echo "=== [2/8] Building Tailscale Core Binaries (tailscaled & tailscale for iOS) ==="
 /bin/zsh ./build_tailscaled.sh
@@ -49,7 +51,7 @@ xcrun --sdk iphoneos clang -isysroot "${SDK_PATH}" \
     cli/cli.c \
     src/common/utun_sys.c \
     src/common/probe_protocol.c \
-    -o dist/tsnativeprobe-cli
+    -o "${DIST_DIR}/tsnativeprobe-cli"
 
 echo "=== [5/8] Compiling Objective-C Core & Swift UI App ==="
 xcrun --sdk iphoneos clang -isysroot "${SDK_PATH}" \
@@ -137,14 +139,14 @@ chmod 755 build/Payload/TSNativeTailscale.app/TSNativeTailscale
 chmod 755 build/Payload/TSNativeTailscale.app/tsprobe-helper
 chmod 755 build/Payload/TSNativeTailscale.app/tailscaled
 chmod 755 build/Payload/TSNativeTailscale.app/tailscale
-chmod 755 dist/tsnativeprobe-cli
+chmod 755 "${DIST_DIR}/tsnativeprobe-cli"
 
 echo "=== [7/8] Signing All Mach-O Binaries and Sealing App Bundle ==="
 "${LDID_BIN}" -Sentitlements/helper.plist build/Payload/TSNativeTailscale.app/tsprobe-helper
 "${LDID_BIN}" -Sentitlements/drop.plist build/Payload/TSNativeTailscale.app/tsdrop-hud
 "${LDID_BIN}" -Sentitlements/helper.plist build/Payload/TSNativeTailscale.app/tailscaled
 "${LDID_BIN}" -Sentitlements/helper.plist build/Payload/TSNativeTailscale.app/tailscale
-"${LDID_BIN}" -Sentitlements/helper.plist dist/tsnativeprobe-cli
+"${LDID_BIN}" -Sentitlements/helper.plist "${DIST_DIR}/tsnativeprobe-cli"
 "${LDID_BIN}" -Sentitlements/app_b.plist build/Payload/TSNativeTailscale.app/TSNativeTailscale
 "${LDID_BIN}" -Sentitlements/share.plist "${SHARE_DIR}/TSFileShare"
 
@@ -155,15 +157,15 @@ codesign --verify --deep --strict build/Payload/TSNativeTailscale.app
 codesign --verify --strict "${SHARE_DIR}"
 
 echo "=== [8/8] Packaging Tunailscale.tipa ==="
-rm -f dist/Tunailscale.tipa
-(cd build && zip -r -9 ../dist/Tunailscale.tipa Payload)
+rm -f "${DIST_DIR}/Tunailscale.tipa"
+(cd build && zip -r -9 "${DIST_DIR}/Tunailscale.tipa" Payload)
 # 从主应用数字版本生成带 v 的交付名，保留两个既有下载地址。
 TS_RELEASE="Tunailscale-v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' src/app/Info.plist).tipa"
-ln -f dist/Tunailscale.tipa "dist/${TS_RELEASE}"
-cp dist/Tunailscale.tipa dist/TSNativeTailscale.tipa
+ln -f "${DIST_DIR}/Tunailscale.tipa" "${DIST_DIR}/${TS_RELEASE}"
+cp "${DIST_DIR}/Tunailscale.tipa" "${DIST_DIR}/TSNativeTailscale.tipa"
 
 echo "Computing SHA-256 checksums..."
-(cd dist && shasum -a 256 "${TS_RELEASE}" Tunailscale.tipa TSNativeTailscale.tipa tsnativeprobe-cli > SHA256SUMS.txt)
+(cd "${DIST_DIR}" && shasum -a 256 "${TS_RELEASE}" Tunailscale.tipa TSNativeTailscale.tipa tsnativeprobe-cli > SHA256SUMS.txt)
 
 echo "=== Build Complete ==="
-cat dist/SHA256SUMS.txt
+cat "${DIST_DIR}/SHA256SUMS.txt"

@@ -1,12 +1,954 @@
-diff --git a/wgengine/router/osrouter/router_userspace_bsd.go b/wgengine/router/osrouter/router_userspace_bsd.go
-index 88eda4c..08f1f3b 100644
---- a/wgengine/router/osrouter/router_userspace_bsd.go
-+++ b/wgengine/router/osrouter/router_userspace_bsd.go
-@@ -6,14 +6,19 @@
- package osrouter
+diff --git a/control/controlclient/auto.go b/control/controlclient/auto.go
+index 8f41724..2be3caa 100644
+--- a/control/controlclient/auto.go
++++ b/control/controlclient/auto.go
+@@ -151,13 +151,15 @@ type Auto struct {
+ 	loginGoal      *LoginGoal  // non-nil if some login activity is desired
+ 	inMapPoll      bool        // true once we get the first MapResponse in a stream; false when HTTP response ends
+ 
+-	authCtx    context.Context // context used for auth requests
+-	mapCtx     context.Context // context used for netmap and update requests
+-	authCancel func()          // cancel authCtx
+-	mapCancel  func()          // cancel mapCtx
+-	authDone   chan struct{}   // when closed, authRoutine is done
+-	mapDone    chan struct{}   // when closed, mapRoutine is done
+-	updateDone chan struct{}   // when closed, updateRoutine is done
++	nativeRateLimitWaits atomic.Int32
++	nativePathGeneration uint64
++	authCtx              context.Context // context used for auth requests
++	mapCtx               context.Context // context used for netmap and update requests
++	authCancel           func()          // cancel authCtx
++	mapCancel            func()          // cancel mapCtx
++	authDone             chan struct{}   // when closed, authRoutine is done
++	mapDone              chan struct{}   // when closed, mapRoutine is done
++	updateDone           chan struct{}   // when closed, updateRoutine is done
+ }
+ 
+ // New creates and starts a new Auto.
+@@ -312,6 +314,24 @@ func (c *Auto) restartMap() {
+ 	c.updateControl()
+ }
+ 
++// NativeNetworkChanged cancels an unsettled control operation after a real
++// route handoff; it keeps the actual login identity, map and keys. Active
++// sockets are closed by tsdial on the same generation. Respect Retry-After.
++func (c *Auto) NativeNetworkChanged(gen uint64) {
++	c.mu.Lock()
++	if c.closed || c.paused || !c.wantLoggedIn || c.nativeRateLimitWaits.Load() > 0 || gen == 0 || gen <= c.nativePathGeneration {
++		c.mu.Unlock()
++		return
++	}
++	c.nativePathGeneration = gen
++	if c.loginGoal != nil && c.loginGoal.url == "" {
++		c.cancelAuthCtxLocked()
++	}
++	c.cancelMapCtxLocked()
++	c.mu.Unlock()
++	c.updateControl()
++}
++
+ func (c *Auto) authRoutine() {
+ 	defer close(c.authDone)
+ 	bo := backoff.NewBackoff("authRoutine", c.logf, 30*time.Second)
+@@ -653,6 +673,8 @@ func (c *Auto) mapRoutine() {
+ // waitRetryAfter sleeps for the delay the server requested in rle, capped at
+ // [maxRetryWindow] or until ctx is done, whichever comes first.
+ func (c *Auto) waitRetryAfter(ctx context.Context, routine string, rle *rateLimitError) {
++	c.nativeRateLimitWaits.Add(1)
++	defer c.nativeRateLimitWaits.Add(-1)
+ 	if rle.retryAfter > maxRetryWindow {
+ 		rle.retryAfter = maxRetryWindow
+ 	}
+diff --git a/control/controlclient/auto_test.go b/control/controlclient/auto_test.go
+index 40c3ab7..884f356 100644
+--- a/control/controlclient/auto_test.go
++++ b/control/controlclient/auto_test.go
+@@ -171,3 +171,32 @@ func TestWaitRetryAfter(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestNativeNetworkChangeGeneration(t *testing.T) {
++	c := &Auto{logf: t.Logf, wantLoggedIn: true, loginGoal: &LoginGoal{}, updateCh: make(chan struct{}, 1)}
++	c.authCtx, c.authCancel = context.WithCancel(context.Background())
++	c.mapCtx, c.mapCancel = context.WithCancel(context.Background())
++	a, m := c.authCtx, c.mapCtx
++	c.NativeNetworkChanged(1)
++	if a.Err() == nil || m.Err() == nil {
++		t.Fatal("old control contexts survived")
++	}
++	a, m = c.authCtx, c.mapCtx
++	c.NativeNetworkChanged(1)
++	if a.Err() != nil || m.Err() != nil {
++		t.Fatal("duplicate generation canceled fresh contexts")
++	}
++	c.nativeRateLimitWaits.Add(1)
++	c.NativeNetworkChanged(2)
++	if a.Err() != nil || m.Err() != nil {
++		t.Fatal("server Retry-After was bypassed")
++	}
++	c.nativeRateLimitWaits.Add(-1)
++	c.closed = true
++	c.NativeNetworkChanged(3)
++	if a.Err() != nil || m.Err() != nil {
++		t.Fatal("closed control restarted")
++	}
++	c.authCancel()
++	c.mapCancel()
++}
+diff --git a/control/controlclient/direct.go b/control/controlclient/direct.go
+index abe8141..64a8167 100644
+--- a/control/controlclient/direct.go
++++ b/control/controlclient/direct.go
+@@ -354,7 +354,7 @@ func NewDirect(opts Options) (*Direct, error) {
+ 		}
+ 		tr.TLSClientConfig = tlsdial.Config(opts.HealthTracker, tr.TLSClientConfig)
+ 		var dialFunc netx.DialFunc
+-		dialFunc, interceptedDial = makeScreenTimeDetectingDialFunc(opts.Dialer.SystemDial)
++		dialFunc, interceptedDial = makeScreenTimeDetectingDialFunc(opts.Dialer.ControlPlaneDial)
+ 		tr.DialContext = dnscache.Dialer(dialFunc, dnsCache)
+ 		tr.DialTLSContext = dnscache.TLSDialer(dialFunc, dnsCache, tr.TLSClientConfig)
+ 		tr.ForceAttemptHTTP2 = true
+@@ -1533,6 +1533,11 @@ func encode(v any) ([]byte, error) {
+ }
+ 
+ func loadServerPubKeys(ctx context.Context, httpc *http.Client, serverURL string) (*tailcfg.OverTLSPublicKeyResponse, error) {
++	if runtime.GOOS == "ios" {
++		bounded, cancel := context.WithTimeout(ctx, 12*time.Second)
++		defer cancel()
++		ctx = bounded
++	}
+ 	keyURL := fmt.Sprintf("%v/key?v=%d", serverURL, tailcfg.CurrentCapabilityVersion)
+ 	req, err := http.NewRequestWithContext(ctx, "GET", keyURL, nil)
+ 	if err != nil {
+diff --git a/control/ts2021/client.go b/control/ts2021/client.go
+index 09de2b0..0ac49a1 100644
+--- a/control/ts2021/client.go
++++ b/control/ts2021/client.go
+@@ -251,7 +251,7 @@ func (nc *Client) dial(ctx context.Context) (*Conn, error) {
+ 		MachineKey:      nc.opts.PrivKey,
+ 		ControlKey:      nc.opts.ServerPubKey,
+ 		ProtocolVersion: cmp.Or(nc.opts.ProtocolVersion, uint16(tailcfg.CurrentCapabilityVersion)),
+-		Dialer:          nc.opts.Dialer.SystemDial,
++		Dialer:          nc.opts.Dialer.ControlPlaneDial,
+ 		DNSCache:        nc.opts.DNSCache,
+ 		DialPlan:        dialPlan,
+ 		Logf:            nc.logf,
+diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
+index 816c023..eefec1b 100644
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -1208,6 +1208,12 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
+ 
+ 	b.pauseOrResumeControlClientLocked()
+ 	prefs := b.pm.CurrentPrefs()
++	if runtime.GOOS == "ios" && delta.NativePathChanged && b.ccAuto != nil && prefs.WantRunning() {
++		cc := b.ccAuto
++		gen := delta.NativePathGeneration
++		d := b.dialer
++		b.goTracker.Go(func() { d.InvalidateNativeControl(gen); cc.NativeNetworkChanged(gen) })
++	}
+ 	if delta.RebindLikelyRequired && prefs.AutoExitNode().IsSet() {
+ 		b.refreshAutoExitNode = true
+ 	}
+@@ -1506,6 +1512,15 @@ func (b *LocalBackend) updateStatusLocked(sb *ipnstate.StatusBuilder) {
+ 		s.Version = version.Long()
+ 		s.TUN = !b.sys.IsNetstack()
+ 		s.BackendState = b.state.String()
++		if runtime.GOOS == "ios" && s.TUN {
++			hasPeerRoutes := false
++			for range cn.routeMgr.OSRoutes().All() {
++				hasPeerRoutes = true
++				break
++			}
++			ready := b.health.RouterHealth() == nil && (b.health.GetInPollNetMap() || hasPeerRoutes)
++			s.NativeRouteReady = &ready
++		}
+ 		s.AuthURL = b.authURL
+ 		if prefs := b.pm.CurrentPrefs(); prefs.Valid() && prefs.AutoUpdate().Check {
+ 			s.ClientVersion = b.lastClientVersion
+@@ -6619,6 +6634,15 @@ func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView
+ 		RemoveCGNATDropRule: nm.HasCap(nodecap.DisableLinuxCGNATDropRule),
+ 	}
+ 
++	if runtime.GOOS == "ios" && !b.sys.IsNetstack() {
++		for pfx := range b.currentNode().routeMgr.Outbound().All() {
++			if pfx.IsSingleIP() && tsaddr.IsTailscaleIP(pfx.Addr()) {
++				rs.NativePeerHosts = append(rs.NativePeerHosts, pfx)
++			}
++		}
++		tsaddr.SortPrefixes(rs.NativePeerHosts)
++	}
++
+ 	if buildfeatures.HasSynology && distro.Get() == distro.Synology {
+ 		// Issue 1995: we don't use iptables on Synology.
+ 		rs.NetfilterMode = preftype.NetfilterOff
+diff --git a/ipn/ipnstate/ipnstate.go b/ipn/ipnstate/ipnstate.go
+index c715785..417d57a 100644
+--- a/ipn/ipnstate/ipnstate.go
++++ b/ipn/ipnstate/ipnstate.go
+@@ -37,6 +37,9 @@ type Status struct {
+ 	// used. If false, it's running in userspace mode.
+ 	TUN bool
+ 
++	// NativeRouteReady is present only for the native iOS tunnel.
++	NativeRouteReady *bool `json:",omitempty"`
++
+ 	// BackendState is an ipn.State string value:
+ 	//  "NoState", "NeedsLogin", "NeedsMachineAuth", "Stopped",
+ 	//  "Starting", "Running".
+diff --git a/net/netmon/netmon.go b/net/netmon/netmon.go
+index 232ddb4..c11e2b9 100644
+--- a/net/netmon/netmon.go
++++ b/net/netmon/netmon.go
+@@ -15,6 +15,7 @@
+ 	"slices"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"tailscale.com/feature/buildfeatures"
+@@ -72,23 +73,26 @@ type Monitor struct {
+ 	b       *eventbus.Client
+ 	changed *eventbus.Publisher[ChangeDelta]
+ 
+-	om     osMon         // nil means not supported on this platform
+-	change chan bool     // send false to wake poller, true to also force ChangeDeltas be sent
+-	stop   chan struct{} // closed on Stop
+-	static bool          // static Monitor that doesn't actually monitor
+-
+-	mu           syncs.Mutex // guards all following fields
+-	cbs          set.HandleSet[ChangeFunc]
+-	ifState      *State
+-	gwValid      bool       // whether gw and gwSelfIP are valid
+-	gw           netip.Addr // our gateway's IP
+-	gwSelfIP     netip.Addr // our own IP address (that corresponds to gw)
+-	started      bool
+-	closed       bool
+-	goroutines   sync.WaitGroup
+-	wallTimer    *time.Timer // nil until Started; re-armed AfterFunc per tick
+-	lastWall     time.Time
+-	jumpDuration time.Duration // wall-clock time elapsed during detected time jump; 0 if no time jump observed since reset
++	om              osMon         // nil means not supported on this platform
++	change          chan bool     // send false to wake poller, true to also force ChangeDeltas be sent
++	stop            chan struct{} // closed on Stop
++	static          bool          // static Monitor that doesn't actually monitor
++	nativePathDirty atomic.Bool   // external default/split route changed
++
++	mu                   syncs.Mutex // guards all following fields
++	nativePathGeneration uint64
++	cbs                  set.HandleSet[ChangeFunc]
++	routeCbs             set.HandleSet[func(RouteChange)]
++	ifState              *State
++	gwValid              bool       // whether gw and gwSelfIP are valid
++	gw                   netip.Addr // our gateway's IP
++	gwSelfIP             netip.Addr // our own IP address (that corresponds to gw)
++	started              bool
++	closed               bool
++	goroutines           sync.WaitGroup
++	wallTimer            *time.Timer // nil until Started; re-armed AfterFunc per tick
++	lastWall             time.Time
++	jumpDuration         time.Duration // wall-clock time elapsed during detected time jump; 0 if no time jump observed since reset
+ }
+ 
+ // ChangeFunc is a callback function registered with Monitor that's called when the
+@@ -119,6 +123,8 @@ type ChangeDelta struct {
+ 	// Computed Fields
+ 
+ 	DefaultInterfaceChanged     bool // whether default route interface changed
++	NativePathChanged           bool // raw iOS external default/split route handoff
++	NativePathGeneration        uint64
+ 	IsLessExpensive             bool // whether new state's default interface is less expensive than old.
+ 	HasPACOrProxyConfigChanged  bool // whether PAC/HTTP proxy config changed
+ 	InterfaceIPsChanged         bool // whether any interface IPs changed in a meaningful way
+@@ -481,6 +487,35 @@ func (m *Monitor) RegisterChangeCallback(callback ChangeFunc) (unregister func()
+ 	}
+ }
+ 
++// RouteChange carries BSD route notifications independently of interface state.
++// A route may disappear without changing any fields in State.
++type RouteChange struct {
++	Rescan         bool // route stream lost data; reconcile from a new snapshot
++	Prefix         netip.Prefix
++	InterfaceIndex int
++}
++
++func (m *Monitor) RegisterRouteChangeCallback(cb func(RouteChange)) func() {
++	if m.static {
++		return func() {}
++	}
++	m.mu.Lock()
++	h := m.routeCbs.Add(cb)
++	m.mu.Unlock()
++	return func() { m.mu.Lock(); delete(m.routeCbs, h); m.mu.Unlock() }
++}
++func (m *Monitor) notifyRouteChange(e RouteChange) {
++	m.mu.Lock()
++	cbs := make([]func(RouteChange), 0, len(m.routeCbs))
++	for _, cb := range m.routeCbs {
++		cbs = append(cbs, cb)
++	}
++	m.mu.Unlock()
++	for _, cb := range cbs {
++		cb(e)
++	}
++}
++
+ // Start starts the monitor.
+ // A monitor can only be started & closed once.
+ func (m *Monitor) Start() {
+@@ -645,7 +680,8 @@ func (m *Monitor) handlePotentialChange(newState *State, forceCallbacks bool) {
+ 	defer m.mu.Unlock()
+ 	oldState := m.ifState
+ 	timeJumped := shouldMonitorTimeJump && m.checkWallTimeAdvanceLocked()
+-	if !timeJumped && !forceCallbacks && oldState.Equal(newState) {
++	pathChanged := m.nativePathDirty.Swap(false)
++	if !timeJumped && !forceCallbacks && !pathChanged && oldState.Equal(newState) {
+ 		// Exactly equal. Nothing to do.
+ 		metricChangeEq.Add(1)
+ 		return
+@@ -658,6 +694,14 @@ func (m *Monitor) handlePotentialChange(newState *State, forceCallbacks bool) {
+ 		return
+ 	}
+ 
++	if pathChanged {
++		delta.NativePathChanged = true
++		m.nativePathGeneration++
++		delta.NativePathGeneration = m.nativePathGeneration
++		if delta.AnyInterfaceUp() {
++			delta.RebindLikelyRequired = true
++		}
++	}
+ 	if delta.RebindLikelyRequired {
+ 		m.gwValid = false
+ 	}
+diff --git a/net/netmon/netmon_darwin.go b/net/netmon/netmon_darwin.go
+index d63ee60..be7fcf1 100644
+--- a/net/netmon/netmon_darwin.go
++++ b/net/netmon/netmon_darwin.go
+@@ -5,7 +5,10 @@
  
  import (
-+	"errors"
+ 	"fmt"
++	"net"
+ 	"net/netip"
++	"os"
++	"runtime"
+ 	"strings"
+ 	"sync"
+ 
+@@ -31,7 +34,7 @@ type unspecifiedMessage struct{
+ 
+ func (unspecifiedMessage) ignore() bool { return false }
+ 
+-func newOSMon(_ *eventbus.Bus, logf logger.Logf, _ *Monitor) (osMon, error) {
++func newOSMon(_ *eventbus.Bus, logf logger.Logf, mon *Monitor) (osMon, error) {
+ 	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, 0)
+ 	if err != nil {
+ 		return nil, err
+@@ -39,10 +42,12 @@ func newOSMon(_ *eventbus.Bus, logf logger.Logf, _ *Monitor) (osMon, error) {
+ 	return &darwinRouteMon{
+ 		logf: logf,
+ 		fd:   fd,
++		mon:  mon,
+ 	}, nil
+ }
+ 
+ type darwinRouteMon struct {
++	mon       *Monitor
+ 	logf      logger.Logf
+ 	fd        int // AF_ROUTE socket
+ 	buf       [2 << 10]byte
+@@ -61,6 +66,12 @@ func (m *darwinRouteMon) Receive() (message, error) {
+ 	for {
+ 		n, err := unix.Read(m.fd, m.buf[:])
+ 		if err != nil {
++			if runtime.GOOS == "ios" && m.mon != nil && err == unix.ENOBUFS {
++				m.mon.notifyRouteChange(RouteChange{Rescan: true})
++				m.mon.nativePathDirty.Store(true)
++				m.mon.InjectEvent()
++				return unspecifiedMessage{}, nil
++			}
+ 			return nil, err
+ 		}
+ 		msgs, err := func() (msgs []route.Message, err error) {
+@@ -77,6 +88,11 @@ func (m *darwinRouteMon) Receive() (message, error) {
+ 			return route.ParseRIB(route.RIBTypeRoute, m.buf[:n])
+ 		}()
+ 		if err != nil {
++			if runtime.GOOS == "ios" && m.mon != nil {
++				m.mon.notifyRouteChange(RouteChange{Rescan: true})
++				m.mon.nativePathDirty.Store(true)
++				m.mon.InjectEvent()
++			}
+ 			if debugRouteMessages {
+ 				m.logf("read %d bytes (% 02x), failed to parse RIB: %v", n, m.buf[:n], err)
+ 			}
+@@ -90,6 +106,15 @@ func (m *darwinRouteMon) Receive() (message, error) {
+ 		}
+ 		nSkip := 0
+ 		for _, msg := range msgs {
++			if runtime.GOOS == "ios" && m.mon != nil {
++				if e, ok := nativeRouteChange(msg, uintptr(os.Getpid())); ok {
++					m.mon.notifyRouteChange(e)
++					if e.Prefix.IsValid() && e.Prefix.Bits() <= 2 {
++						m.mon.nativePathDirty.Store(true)
++						m.mon.InjectEvent()
++					}
++				}
++			}
+ 			if m.skipMessage(msg) {
+ 				nSkip++
+ 			}
+@@ -107,6 +132,40 @@ func (m *darwinRouteMon) Receive() (message, error) {
+ 	}
+ }
+ 
++// nativeRouteChange excludes lookup/miss traffic and our own write echoes.
++// The native router debounces only overlapping routes or its own addresses.
++func nativeRouteChange(msg route.Message, pid uintptr) (RouteChange, bool) {
++	switch v := msg.(type) {
++	case *route.InterfaceAddrMessage:
++		if v.Type == unix.RTM_NEWADDR || v.Type == unix.RTM_DELADDR {
++			return RouteChange{InterfaceIndex: v.Index}, true
++		}
++	case *route.RouteMessage:
++		if v.ID == pid || v.Err != nil || v.Flags&unix.RTF_WASCLONED != 0 || (v.Type != unix.RTM_ADD && v.Type != unix.RTM_DELETE && v.Type != unix.RTM_CHANGE) {
++			break
++		}
++		ip := ipOfAddr(addrType(v.Addrs, unix.RTAX_DST)).WithZone("")
++		if !ip.IsValid() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
++			break
++		}
++		bits := ip.BitLen()
++		if v.Flags&unix.RTF_HOST == 0 && ip.IsUnspecified() {
++			bits = 0
++		}
++		if v.Flags&unix.RTF_HOST == 0 {
++			if mask := ipOfAddr(addrType(v.Addrs, unix.RTAX_NETMASK)); mask.IsValid() {
++				n, sz := net.IPMask(mask.AsSlice()).Size()
++				if sz != ip.BitLen() {
++					break
++				}
++				bits = n
++			}
++		}
++		return RouteChange{Prefix: netip.PrefixFrom(ip, bits).Masked(), InterfaceIndex: v.Index}, true
++	}
++	return RouteChange{}, false
++}
++
+ func (m *darwinRouteMon) skipMessage(msg route.Message) bool {
+ 	switch msg := msg.(type) {
+ 	case *route.InterfaceMulticastAddrMessage:
+@@ -158,7 +217,7 @@ func (m *darwinRouteMon) skipRouteMessage(msg *route.RouteMessage) bool {
+ 	// link changes, which trigger a re-STUN/netcheck loop when a probe
+ 	// destination is unreachable (e.g. IPv6 DERP probes on a network with
+ 	// no IPv6 default route), as each failed probe emits another RTM_MISS.
+-	if msg.Type == unix.RTM_MISS {
++	if msg.Type == unix.RTM_MISS || (runtime.GOOS == "ios" && msg.Type == unix.RTM_GET && msg.ID == uintptr(os.Getpid())) {
+ 		return true
+ 	}
+ 	if ip := ipOfAddr(addrType(msg.Addrs, unix.RTAX_DST)); ip.IsLinkLocalUnicast() {
+diff --git a/net/netmon/netmon_darwin_test.go b/net/netmon/netmon_darwin_test.go
+index 690c115..6847d7d 100644
+--- a/net/netmon/netmon_darwin_test.go
++++ b/net/netmon/netmon_darwin_test.go
+@@ -54,3 +54,26 @@ func TestSkipRouteMessage(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestNativeRouteChange(t *testing.T) {
++	dst := &route.Inet6Addr{IP: [16]byte{0xfd, 7, 0x11, 0x5c}}
++	for _, typ := range []int{unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE, unix.RTM_MISS, unix.RTM_GET} {
++		for _, pid := range []uintptr{1, 2} {
++			r := &route.RouteMessage{Type: typ, ID: pid, Index: 9, Flags: unix.RTF_HOST, Addrs: []route.Addr{dst}}
++			e, ok := nativeRouteChange(r, 1)
++			want := pid != 1 && (typ == unix.RTM_ADD || typ == unix.RTM_DELETE || typ == unix.RTM_CHANGE)
++			if ok != want || ok && (e.Prefix.Bits() != 128 || e.InterfaceIndex != 9) {
++				t.Fatalf("event type=%d pid=%d: %+v %v", typ, pid, e, ok)
++			}
++		}
++	}
++}
++
++func TestNativeDefaultRouteWithoutMask(t *testing.T) {
++	for _, dst := range []route.Addr{&route.Inet4Addr{}, &route.Inet6Addr{}} {
++		e, ok := nativeRouteChange(&route.RouteMessage{Type: unix.RTM_DELETE, ID: 2, Index: 7, Addrs: []route.Addr{dst}}, 1)
++		if !ok || e.Prefix.Bits() != 0 {
++			t.Fatalf("default route event ignored: %+v %v", e, ok)
++		}
++	}
++}
+diff --git a/net/netns/netns.go b/net/netns/netns.go
+index fe7ff4d..124a3e6 100644
+--- a/net/netns/netns.go
++++ b/net/netns/netns.go
+@@ -19,6 +19,7 @@
+ 	"net/netip"
+ 	"runtime"
+ 	"sync/atomic"
++	"syscall"
+ 
+ 	"tailscale.com/net/netknob"
+ 	"tailscale.com/net/netmon"
+@@ -110,6 +111,22 @@ func NewDialer(logf logger.Logf, netMon *netmon.Monitor) Dialer {
+ 	})
+ }
+ 
++// nativeControlSocket is installed only by the Darwin implementation.
++var nativeControlSocket func(logger.Logf, *netmon.Monitor, string) func(string, string, syscall.RawConn) error
++
++// NewControlPlaneDialer allows native iOS control traffic to use the system's
++// authorized external path without changing the data-plane socket policy.
++func NewControlPlaneDialer(logf logger.Logf, mon *netmon.Monitor, ownTUN string) Dialer {
++	if nativeControlSocket == nil || ownTUN == "" || disabled.Load() {
++		return NewDialer(logf, mon)
++	}
++	d := &net.Dialer{KeepAlive: netknob.PlatformTCPKeepAlive(), Control: nativeControlSocket(logf, mon, ownTUN)}
++	if wrapDialer != nil {
++		return wrapDialer(d)
++	}
++	return d
++}
++
+ // FromDialer returns sets d.Control as necessary to run in a logical
+ // network namespace that doesn't route back into Tailscale. It also
+ // handles using a SOCKS if configured in the environment with
+diff --git a/net/netns/netns_darwin.go b/net/netns/netns_darwin.go
+index 844128d..e2627fd 100644
+--- a/net/netns/netns_darwin.go
++++ b/net/netns/netns_darwin.go
+@@ -12,8 +12,10 @@
+ 	"net"
+ 	"net/netip"
+ 	"os"
++	"runtime"
+ 	"strings"
+ 	"syscall"
++	"tailscale.com/net/routetable"
+ 
+ 	"golang.org/x/net/route"
+ 	"golang.org/x/sys/unix"
+@@ -24,6 +26,70 @@
+ 	"tailscale.com/version"
+ )
+ 
++func init() {
++	if runtime.GOOS == "ios" {
++		nativeControlSocket = controlPlaneSocket
++	}
++}
++
++// Keep the system's NECP policy for every real external route, including another VPN.
++func nativeControlUsesSystemPath(ownIndex, targetIndex int) bool {
++	return ownIndex > 0 && targetIndex > 0 && targetIndex != ownIndex
++}
++func nativeControlSafeEscape(ownIndex, escapeIndex int) bool {
++	return ownIndex > 0 && escapeIndex > 0 && escapeIndex != ownIndex
++}
++
++func controlPlaneSocket(logf logger.Logf, mon *netmon.Monitor, ownName string) func(string, string, syscall.RawConn) error {
++	return func(network, address string, c syscall.RawConn) error {
++		if !strings.HasPrefix(network, "tcp") || !strings.HasPrefix(ownName, "utun") || isLocalhost(address) {
++			return controlLogf(logf, mon, network, address, c)
++		}
++		ip, e := parseAddress(address)
++		if e != nil {
++			return e
++		}
++		own, e := net.InterfaceByName(ownName)
++		if e != nil {
++			return e
++		}
++		idx, e := routetable.RouteInterfaceIndex(ip)
++		if e != nil {
++			return fmt.Errorf("control route lookup: %w", e)
++		}
++		if nativeControlUsesSystemPath(own.Index, idx) {
++			logf("native control: system path ifindex=%d family=%d", idx, ip.BitLen())
++			return nil
++		}
++		// Exit nodes or advertised routes can cover the control destination. Never
++		// take an unbound socket if the underlying route points into our own TUN.
++		idx, e = getInterfaceIndex(logf, mon, address)
++		if e != nil || !nativeControlSafeEscape(own.Index, idx) {
++			return errors.New("native control: no safe non-Tailscale route")
++		}
++		ifc, e := net.InterfaceByIndex(idx)
++		if e != nil || ifc.Flags&net.FlagUp == 0 {
++			return errors.New("native control: escape interface unavailable")
++		}
++		addrs, e := ifc.Addrs()
++		if e != nil {
++			return e
++		}
++		usable := false
++		for _, a := range addrs {
++			if p, e := netip.ParsePrefix(a.String()); e == nil && p.Addr().BitLen() == ip.BitLen() && !p.Addr().IsLinkLocalUnicast() {
++				usable = true
++				break
++			}
++		}
++		if !usable {
++			return errors.New("native control: escape has no address for destination family")
++		}
++		logf("native control: own route avoided via ifindex=%d family=%d", idx, ip.BitLen())
++		return bindConnToInterface(c, network, address, idx, logf)
++	}
++}
++
+ func control(logf logger.Logf, netMon *netmon.Monitor) func(network, address string, c syscall.RawConn) error {
+ 	return func(network, address string, c syscall.RawConn) error {
+ 		return controlLogf(logf, netMon, network, address, c)
+diff --git a/net/netns/netns_darwin_test.go b/net/netns/netns_darwin_test.go
+index 768b095..14a4795 100644
+--- a/net/netns/netns_darwin_test.go
++++ b/net/netns/netns_darwin_test.go
+@@ -82,3 +82,17 @@ func TestGetInterfaceIndex(t *testing.T) {
+ 		}
+ 	})
+ }
++
++func TestNativeControlRouteDecision(t *testing.T) {
++	for _, tc := range []struct {
++		own, target int
++		system      bool
++	}{{5, 8, true}, {5, 1, true}, {5, 5, false}, {5, 0, false}, {0, 8, false}} {
++		if got := nativeControlUsesSystemPath(tc.own, tc.target); got != tc.system {
++			t.Errorf("own=%d target=%d: %v", tc.own, tc.target, got)
++		}
++	}
++	if nativeControlSafeEscape(5, 5) || nativeControlSafeEscape(5, 0) || !nativeControlSafeEscape(5, 8) {
++		t.Fatal("unsafe escape decision")
++	}
++}
+diff --git a/net/routetable/routetable_bsd.go b/net/routetable/routetable_bsd.go
+index f5306d8..f18d01d 100644
+--- a/net/routetable/routetable_bsd.go
++++ b/net/routetable/routetable_bsd.go
+@@ -22,6 +22,8 @@
+ )
+ 
+ type RouteEntryBSD struct {
++	// InterfaceIdx is the kernel route output interface index, independent of the gateway.
++	InterfaceIdx int
+ 	// GatewayInterface is the name of the interface specified as a gateway
+ 	// for this route, if any.
+ 	GatewayInterface string
+@@ -145,7 +147,7 @@ func populateDestination(re *RouteEntry, ifs map[int]netmon.Interface, rm *route
+ 		re.Family = 6
+ 	}
+ 	re.Dst = RouteDestination{
+-		Prefix: netip.PrefixFrom(ip, 32), // default if nothing more specific
++		Prefix: netip.PrefixFrom(ip, ip.BitLen()), // host route unless netmask says otherwise
+ 	}
+ 
+ 	// If the RTF_HOST flag is set, then this is a host route and there's
+@@ -160,7 +162,7 @@ func populateDestination(re *RouteEntry, ifs map[int]netmon.Interface, rm *route
+ 	}
+ 
+ 	nm := ipFromRMAddr(ifs, rm.Addrs[unix.RTAX_NETMASK])
+-	if !ip.IsValid() {
++	if !nm.IsValid() {
+ 		return
+ 	}
+ 
+@@ -216,7 +218,8 @@ func routeEntryFromMsg(ifsByIdx map[int]netmon.Interface, msg route.Message) (Ro
+ 	}
+ 
+ 	reSys := RouteEntryBSD{
+-		RawFlags: rm.Flags,
++		RawFlags:     rm.Flags,
++		InterfaceIdx: rm.Index,
+ 	}
+ 	for fv, fs := range flags {
+ 		if rm.Flags&fv == fv {
+diff --git a/net/routetable/routetable_bsd_test.go b/net/routetable/routetable_bsd_test.go
+index df515c5..163bf28 100644
+--- a/net/routetable/routetable_bsd_test.go
++++ b/net/routetable/routetable_bsd_test.go
+@@ -112,6 +112,7 @@ type testCase struct {
+ 				Sys:     RouteEntryBSD{},
+ 			},
+ 		},
++		{name: "IPv6Host", msg: &route.RouteMessage{Version: 3, Type: rmExpectedType, Index: 2, Flags: unix.RTF_HOST, Addrs: []route.Addr{ip6("fd7a:115c:a1e0::1"), link(2, "")}}, want: RouteEntry{Family: 6, Type: RouteTypeOther, Dst: RouteDestination{Prefix: netip.MustParsePrefix("fd7a:115c:a1e0::1/128")}, Interface: "tailscale0", Sys: RouteEntryBSD{InterfaceIdx: 2, GatewayInterface: "tailscale0", GatewayIdx: 2, Flags: []string{"host"}, RawFlags: unix.RTF_HOST}}},
+ 		{
+ 			name: "IPv6WithZone",
+ 			msg: &route.RouteMessage{
+@@ -287,7 +288,7 @@ type testCase struct {
+ 				Type:      RouteTypeUnicast,
+ 				Dst:       RouteDestination{Prefix: netip.MustParsePrefix("1.2.3.4/32")},
+ 				Interface: "iface0",
+-				Sys:       RouteEntryBSD{},
++				Sys:       RouteEntryBSD{InterfaceIdx: 1},
+ 			},
+ 		},
+ 		{
+@@ -431,3 +432,17 @@ func TestGetRouteTable(t *testing.T) {
+ 		t.Errorf("expected at least one default route; routes=%v", routes)
+ 	}
+ }
++
++func TestNativeRouteLookupIncludes(t *testing.T) {
++	v4 := netip.MustParseAddr("198.51.100.2")
++	v6 := netip.MustParseAddr("2001:db8::2")
++	if !routeLookupIncludes(&route.RouteMessage{Addrs: []route.Addr{&route.Inet4Addr{}}}, v4) {
++		t.Fatal("default route rejected")
++	}
++	if !routeLookupIncludes(&route.RouteMessage{Flags: unix.RTF_HOST, Addrs: []route.Addr{&route.Inet6Addr{IP: v6.As16()}}}, v6) {
++		t.Fatal("IPv6 host route rejected")
++	}
++	if routeLookupIncludes(&route.RouteMessage{Flags: unix.RTF_HOST, Addrs: []route.Addr{&route.Inet6Addr{IP: netip.MustParseAddr("2001:db8::3").As16()}}}, v6) {
++		t.Fatal("unrelated route accepted")
++	}
++}
+diff --git a/net/tsdial/tsdial.go b/net/tsdial/tsdial.go
+index 8c07d11..5bcae39 100644
+--- a/net/tsdial/tsdial.go
++++ b/net/tsdial/tsdial.go
+@@ -98,18 +98,23 @@ type Dialer struct {
+ 	// installed at construction time. It is read without holding mu.
+ 	resolveMagicDNS atomic.Pointer[func(hostname, network string) (_ netip.Addr, ok bool)]
+ 
+-	mu               syncs.Mutex
+-	closed           bool
+-	tunName          string // tun device name
+-	netMon           *netmon.Monitor
+-	netMonUnregister func()
+-	exitDNSDoHBase   string                 // non-empty if DoH-proxying exit node in use; base URL+path (without '?')
+-	dnsCache         *dnscache.MessageCache // nil until first non-empty SetExitDNSDoH
+-	nextSysConnID    int
+-	activeSysConns   map[int]net.Conn // active connections not yet closed
+-	bus              *eventbus.Bus    // only used for comparison with already set bus.
+-	eventClient      *eventbus.Client
+-	eventBusSubs     eventbus.Monitor
++	mu                       syncs.Mutex
++	closed                   bool
++	tunName                  string // tun device name
++	netMon                   *netmon.Monitor
++	netMonUnregister         func()
++	exitDNSDoHBase           string                 // non-empty if DoH-proxying exit node in use; base URL+path (without '?')
++	dnsCache                 *dnscache.MessageCache // nil until first non-empty SetExitDNSDoH
++	nextSysConnID            int
++	activeSysConns           map[int]net.Conn // active connections not yet closed
++	controlConns             map[int]bool
++	controlGeneration        uint64
++	lastNativePathGeneration uint64
++	controlCtx               context.Context
++	controlCancel            context.CancelFunc
++	bus                      *eventbus.Bus // only used for comparison with already set bus.
++	eventClient              *eventbus.Client
++	eventBusSubs             eventbus.Monitor
+ }
+ 
+ // sysConn wraps a net.Conn that was created using d.SystemDial.
+@@ -215,6 +220,11 @@ func (d *Dialer) Close() error {
+ 	d.mu.Lock()
+ 	defer d.mu.Unlock()
+ 	d.closed = true
++	if d.controlCancel != nil {
++		d.controlCancel()
++		d.controlCancel = nil
++	}
++	d.controlGeneration++
+ 	if d.netMonUnregister != nil {
+ 		d.netMonUnregister()
+ 		d.netMonUnregister = nil
+@@ -307,19 +317,63 @@ func (d *Dialer) linkChanged(delta *netmon.ChangeDelta) {
+ 	d.mu.Lock()
+ 	defer d.mu.Unlock()
+ 	var anyClosed bool
++	nativeEvent := delta.NativePathChanged && delta.NativePathGeneration != 0
++	if nativeEvent {
++		d.invalidateNativeControlLocked(delta.NativePathGeneration)
++	}
++	controlChanged := !delta.IsInitialState && !nativeEvent && (delta.DefaultInterfaceChanged || (delta.InterfaceIPsChanged && delta.RebindLikelyRequired) || delta.HasPACOrProxyConfigChanged)
++	if controlChanged {
++		d.cancelControlGenerationLocked()
++	}
+ 	for id, c := range d.activeSysConns {
+-		if changeAffectsConn(delta, c) {
++		if nativeEvent && d.controlConns[id] {
++			continue
++		} // already invalidated, never close a socket from the new generation twice
++		if changeAffectsConn(delta, c) || (controlChanged && d.controlConns[id]) {
+ 			anyClosed = true
+ 			d.logf("tsdial: closing system connection %v->%v due to link change", c.LocalAddr(), c.RemoteAddr())
+ 			go c.Close()
+ 			delete(d.activeSysConns, id)
++			delete(d.controlConns, id)
+ 		}
+ 	}
++
+ 	if anyClosed {
+ 		metricLinkChangeConnClosed.Add(1)
+ 	}
+ }
+ 
++func (d *Dialer) cancelControlGenerationLocked() {
++	d.controlGeneration++
++	if d.controlCancel != nil {
++		d.controlCancel()
++		d.controlCancel = nil
++		d.controlCtx = nil
++	}
++}
++func (d *Dialer) invalidateNativeControlLocked(gen uint64) {
++	if d.closed || gen == 0 || gen <= d.lastNativePathGeneration {
++		return
++	}
++	d.lastNativePathGeneration = gen
++	d.cancelControlGenerationLocked()
++	for id := range d.controlConns {
++		if c := d.activeSysConns[id]; c != nil {
++			go c.Close()
++		}
++		delete(d.activeSysConns, id)
++		delete(d.controlConns, id)
++	}
++}
++
++// InvalidateNativeControl orders pending-dial invalidation ahead of restarting
++// the control RPC. It is idempotent across independent event-bus subscribers.
++func (d *Dialer) InvalidateNativeControl(gen uint64) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.invalidateNativeControlLocked(gen)
++}
++
+ // changeAffectsConn reports whether the network change delta affects
+ // the provided connection.
+ func changeAffectsConn(delta *netmon.ChangeDelta, conn net.Conn) bool {
+@@ -362,6 +416,7 @@ func (d *Dialer) closeSysConn(id int) {
+ 		return
+ 	}
+ 	delete(d.activeSysConns, id)
++	delete(d.controlConns, id)
+ 	go c.Close() // ignore the error
+ }
+ 
+@@ -537,6 +592,17 @@ func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
+ // connections if the default interface changes. It is used to connect to
+ // Control and (in the future, as of 2022-04-27) DERPs..
+ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn, error) {
++	return d.systemDial(ctx, network, addr, false)
++}
++
++// ControlPlaneDial is used only by the control key and Noise transports.
++// Native iOS sockets respect the system's selected external path and keep
++// normal SystemDial connection tracking and cancellation semantics.
++func (d *Dialer) ControlPlaneDial(ctx context.Context, network, addr string) (net.Conn, error) {
++	return d.systemDial(ctx, network, addr, runtime.GOOS == "ios" && strings.HasPrefix(d.TUNName(), "utun"))
++}
++
++func (d *Dialer) systemDial(ctx context.Context, network, addr string, isControl bool) (net.Conn, error) {
+ 	d.mu.Lock()
+ 	if d.netMon == nil && d.sysDialForTest == nil {
+ 		d.mu.Unlock()
+@@ -545,36 +611,82 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
+ 		}
+ 		return nil, errors.New("SystemDial requires a netmon.Monitor; call SetNetMon first")
+ 	}
+-	closed := d.closed
+-	d.mu.Unlock()
+-	if closed {
++	if d.closed {
++		d.mu.Unlock()
+ 		return nil, net.ErrClosed
+ 	}
+-
++	own, mon, gen := d.tunName, d.netMon, d.controlGeneration
++	var lifetime context.Context
++	if isControl {
++		if d.controlCtx == nil {
++			d.controlCtx, d.controlCancel = context.WithCancel(context.Background())
++		}
++		lifetime = d.controlCtx
++	}
++	d.mu.Unlock()
++	if lifetime != nil {
++		child, cancel := context.WithCancel(ctx)
++		defer cancel()
++		stop := context.AfterFunc(lifetime, cancel)
++		defer stop()
++		ctx = child
++	}
+ 	var c net.Conn
+ 	var err error
+ 	if d.sysDialForTest != nil {
+ 		c, err = d.sysDialForTest(ctx, network, addr)
++	} else if isControl {
++		c, err = netns.NewControlPlaneDialer(d.logf, mon, own).DialContext(ctx, network, addr)
+ 	} else {
+-		d.netnsDialerOnce.Do(func() {
+-			d.netnsDialer = netns.NewDialer(d.logf, d.netMon)
+-		})
++		d.netnsDialerOnce.Do(func() { d.netnsDialer = netns.NewDialer(d.logf, mon) })
+ 		c, err = d.netnsDialer.DialContext(ctx, network, addr)
+ 	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if isControl && d.sysDialForTest == nil && controlUsesOwnAddress(c, own) {
++		c.Close()
++		return nil, errors.New("native control: own TUN local address rejected")
++	}
+ 	d.mu.Lock()
+ 	defer d.mu.Unlock()
++	if d.closed || (isControl && gen != d.controlGeneration) {
++		c.Close()
++		return nil, context.Canceled
++	}
+ 	id := d.nextSysConnID
+ 	d.nextSysConnID++
+ 	mak.Set(&d.activeSysConns, id, c)
++	if isControl {
++		mak.Set(&d.controlConns, id, true)
++	}
++	return sysConn{id: id, d: d, Conn: c}, nil
++}
+ 
+-	return sysConn{
+-		id:   id,
+-		d:    d,
+-		Conn: c,
+-	}, nil
++func controlUsesOwnAddress(c net.Conn, own string) bool {
++	a, ok := c.LocalAddr().(*net.TCPAddr)
++	if !ok {
++		return true
++	}
++	ip, ok := netip.AddrFromSlice(a.IP)
++	if !ok {
++		return true
++	}
++	ip = ip.Unmap()
++	iface, err := net.InterfaceByName(own)
++	if err != nil {
++		return true
++	}
++	addrs, err := iface.Addrs()
++	if err != nil {
++		return true
++	}
++	for _, a := range addrs {
++		if p, e := netip.ParsePrefix(a.String()); e == nil && p.Addr().Unmap() == ip {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ // UserDial connects to the provided network address as if a user were
+diff --git a/wgengine/router/osrouter/router_userspace_bsd.go b/wgengine/router/osrouter/router_userspace_bsd.go
+index 88eda4c..c510d69 100644
+--- a/wgengine/router/osrouter/router_userspace_bsd.go
++++ b/wgengine/router/osrouter/router_userspace_bsd.go
+@@ -8,12 +8,16 @@
+ import (
  	"fmt"
  	"log"
 +	"net"
@@ -22,7 +964,38 @@ index 88eda4c..08f1f3b 100644
  	"tailscale.com/health"
  	"tailscale.com/net/netmon"
  	"tailscale.com/net/tsaddr"
-@@ -85,6 +90,9 @@ func cmd(args ...string) *exec.Cmd {
+@@ -29,6 +33,7 @@ type userspaceBSDRouter struct {
+ 	tunname string
+ 	local   []netip.Prefix
+ 	routes  map[netip.Prefix]bool
++	ios     *iosRouteReconciler
+ }
+ 
+ func newUserspaceBSDRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor, health *health.Tracker) (*userspaceBSDRouter, error) {
+@@ -37,12 +42,20 @@ func newUserspaceBSDRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.M
+ 		return nil, err
+ 	}
+ 
+-	return &userspaceBSDRouter{
++	r := &userspaceBSDRouter{
+ 		logf:    logf,
+ 		netMon:  netMon,
+ 		health:  health,
+ 		tunname: tunname,
+-	}, nil
++	}
++	if runtime.GOOS == "ios" {
++		ifc, err := net.InterfaceByName(tunname)
++		if err != nil {
++			return nil, err
++		}
++		r.ios = newIOSRouteReconciler(r, ifc.Index)
++	}
++	return r, nil
+ }
+ 
+ func (r *userspaceBSDRouter) addrsToRemove(newLocalAddrs []netip.Prefix) (remove []netip.Prefix) {
+@@ -85,6 +98,9 @@ func cmd(args ...string) *exec.Cmd {
  }
  
  func (r *userspaceBSDRouter) Up() error {
@@ -32,17 +1005,20 @@ index 88eda4c..08f1f3b 100644
  	ifup := []string{"ifconfig", r.tunname, "up"}
  	if out, err := cmd(ifup...).CombinedOutput(); err != nil {
  		r.logf("running ifconfig failed: %v\n%s", err, out)
-@@ -93,6 +101,57 @@ func (r *userspaceBSDRouter) Up() error {
+@@ -93,6 +109,57 @@ func (r *userspaceBSDRouter) Up() error {
  	return nil
  }
  
 +// setIOSRoute updates one kernel route without relying on the absent iOS route binary.
-+func (r *userspaceBSDRouter) setIOSRoute(prefix netip.Prefix, messageType int) error {
++func (r *userspaceBSDRouter) setIOSRoute(prefix netip.Prefix, messageType int, index int) error {
 +	ifc, err := net.InterfaceByName(r.tunname)
 +	if err != nil {
 +		return fmt.Errorf("looking up interface %q: %w", r.tunname, err)
 +	}
 +
++	if ifc.Index != index {
++		return fmt.Errorf("utun interface identity changed")
++	}
 +	prefix = prefix.Masked()
 +	var dst, mask route.Addr
 +	if prefix.Addr().Is4() {
@@ -66,6 +1042,7 @@ index 88eda4c..08f1f3b 100644
 +	msg := route.RouteMessage{
 +		Version: 0x5,
 +		Type:    messageType,
++		Index:   index,
 +		Flags:   unix.RTF_UP | unix.RTF_STATIC,
 +		ID:      uintptr(os.Getpid()),
 +		Seq:     1,
@@ -80,45 +1057,23 @@ index 88eda4c..08f1f3b 100644
 +		return fmt.Errorf("marshaling route message: %w", err)
 +	}
 +	_, err = unix.Write(fd, b)
-+	if (messageType == unix.RTM_ADD && errors.Is(err, unix.EEXIST)) ||
-+		(messageType == unix.RTM_DELETE && errors.Is(err, unix.ESRCH)) {
-+		return nil
-+	}
 +	return err
 +}
 +
  func inet(p netip.Prefix) string {
  	if p.Addr().Is6() {
  		return "inet6"
-@@ -118,6 +177,13 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
+@@ -101,6 +168,9 @@ func inet(p netip.Prefix) string {
+ }
  
- 	// Update the addresses.
- 	for _, addr := range addrsToRemove {
-+		if runtime.GOOS == "ios" {
-+			if err := iosSetAddr(r.tunname, addr, true); err != nil {
-+				r.logf("addr del failed: %v: %v", addr, err)
-+				setErr(err)
-+			}
-+			continue
-+		}
- 		arg := []string{"ifconfig", r.tunname, inet(addr), addr.String(), "-alias"}
- 		out, err := cmd(arg...).CombinedOutput()
- 		if err != nil {
-@@ -126,6 +192,13 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
- 		}
+ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
++	if r.ios != nil {
++		return r.ios.set(cfg)
++	}
+ 	if cfg == nil {
+ 		cfg = &shutdownConfig
  	}
- 	for _, addr := range r.addrsToAdd(cfg.LocalAddrs) {
-+		if runtime.GOOS == "ios" {
-+			if err := iosSetAddr(r.tunname, addr, false); err != nil {
-+				r.logf("addr add failed: %v: %v", addr, err)
-+				setErr(err)
-+			}
-+			continue
-+		}
- 		var arg []string
- 		if runtime.GOOS == "freebsd" && addr.Addr().Is6() && addr.Bits() == 128 {
- 			// FreeBSD rejects tun addresses of the form fc00::1/128 -> fc00::1,
-@@ -146,7 +219,7 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
+@@ -146,7 +216,7 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
  
  	newRoutes := make(map[netip.Prefix]bool)
  	for _, route := range cfg.Routes {
@@ -127,36 +1082,880 @@ index 88eda4c..08f1f3b 100644
  			// Because we added the interface address as a /48 above,
  			// the kernel already created the Tailscale ULA route
  			// implicitly. We mustn't try to add/delete it ourselves.
-@@ -157,6 +230,13 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
- 	// Delete any preexisting routes.
- 	for route := range r.routes {
- 		if resetRoutes || !newRoutes[route] {
-+			if runtime.GOOS == "ios" {
-+				if err := r.setIOSRoute(route, unix.RTM_DELETE); err != nil {
-+					r.logf("route del failed: %v: %v", route, err)
-+					setErr(err)
+@@ -201,5 +271,8 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
+ }
+ 
+ func (r *userspaceBSDRouter) Close() error {
++	if r.ios != nil {
++		r.ios.close()
++	}
+ 	return nil
+ }
+diff --git a/wgengine/router/router.go b/wgengine/router/router.go
+index a253590..a933aca 100644
+--- a/wgengine/router/router.go
++++ b/wgengine/router/router.go
+@@ -115,6 +115,10 @@ type Config struct {
+ 	// this node has chosen to use.
+ 	Routes []netip.Prefix
+ 
++	// NativePeerHosts retains exact authorized destinations for iOS route
++	// conflict checks after OS route aggregation. It never adds routes.
++	NativePeerHosts []netip.Prefix
++
+ 	// LocalRoutes are the routes that should not be routed through Tailscale.
+ 	// There are no priorities set in how these routes are added, normal
+ 	// routing rules apply.
+@@ -159,6 +163,7 @@ func (c *Config) Clone() *Config {
+ 	c2 := *c
+ 	c2.LocalAddrs = slices.Clone(c.LocalAddrs)
+ 	c2.Routes = slices.Clone(c.Routes)
++	c2.NativePeerHosts = slices.Clone(c.NativePeerHosts)
+ 	c2.LocalRoutes = slices.Clone(c.LocalRoutes)
+ 	c2.SubnetRoutes = slices.Clone(c.SubnetRoutes)
+ 	return &c2
+diff --git a/net/routetable/routetable_bsd_lookup.go b/net/routetable/routetable_bsd_lookup.go
+new file mode 100644
+index 0000000..9a67a74
+--- /dev/null
++++ b/net/routetable/routetable_bsd_lookup.go
+@@ -0,0 +1,124 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build darwin || freebsd || openbsd
++
++package routetable
++
++import (
++	"errors"
++	"golang.org/x/net/route"
++	"golang.org/x/sys/unix"
++	"net"
++	"net/netip"
++	"os"
++	"sync/atomic"
++	"time"
++)
++
++// RouteInterfaceIndex is an unscoped kernel lookup of one destination.
++// Correlate the reply to our request; unrelated broadcasts never count.
++var nativeRouteSeq atomic.Uint32
++
++func RouteInterfaceIndex(ip netip.Addr) (index int, reterr error) {
++	defer func() {
++		if recover() != nil {
++			index = 0
++			reterr = errors.New("native route lookup RIB parse failed")
++		}
++	}()
++	deadline := time.Now().Add(500 * time.Millisecond)
++	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
++	if err != nil {
++		return 0, err
++	}
++	defer unix.Close(fd)
++	if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 500000}); err != nil {
++		return 0, err
++	}
++	var dst route.Addr
++	if ip.Is4() {
++		dst = &route.Inet4Addr{IP: ip.As4()}
++	} else {
++		dst = &route.Inet6Addr{IP: ip.As16()}
++	}
++	req := route.RouteMessage{Version: 5, Type: unix.RTM_GET, Flags: unix.RTF_UP, ID: uintptr(os.Getpid()), Seq: int(nativeRouteSeq.Add(1) | 0x40000000), Addrs: []route.Addr{unix.RTAX_DST: dst}}
++	b, err := req.Marshal()
++	if err != nil {
++		return 0, err
++	}
++	if _, err = unix.Write(fd, b); err != nil {
++		return 0, err
++	}
++	var buf [2048]byte
++	for i := 0; i < 8; i++ {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return 0, errors.New("native route lookup timeout")
++		}
++		tv := unix.NsecToTimeval(remaining.Nanoseconds())
++		if e := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); e != nil {
++			return 0, e
++		}
++		n, e := unix.Read(fd, buf[:])
++		if e != nil {
++			return 0, e
++		}
++		msgs, e := route.ParseRIB(route.RIBTypeRoute, buf[:n])
++		if e != nil {
++			return 0, e
++		}
++		for _, msg := range msgs {
++			if r, ok := msg.(*route.RouteMessage); ok && r.Type == req.Type && r.ID == req.ID && r.Seq == req.Seq {
++				if r.Err != nil {
++					return 0, r.Err
 +				}
-+				continue
-+			}
- 			net := netipx.PrefixIPNet(route)
- 			nip := net.IP.Mask(net.Mask)
- 			nstr := fmt.Sprintf("%v/%d", nip, route.Bits())
-@@ -177,6 +257,13 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
- 	// Add the routes.
- 	for route := range newRoutes {
- 		if resetRoutes || !r.routes[route] {
-+			if runtime.GOOS == "ios" {
-+				if err := r.setIOSRoute(route, unix.RTM_ADD); err != nil {
-+					r.logf("route add failed: %v: %v", route, err)
-+					setErr(err)
++				if r.Flags&unix.RTF_UP == 0 || r.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 {
++					return 0, errors.New("native route lookup is not usable")
 +				}
-+				continue
++				if !routeLookupIncludes(r, ip) {
++					continue
++				}
++				if r.Index > 0 {
++					return r.Index, nil
++				}
++				return 0, errors.New("route lookup has no output interface")
 +			}
- 			net := netipx.PrefixIPNet(route)
- 			nip := net.IP.Mask(net.Mask)
- 			nstr := fmt.Sprintf("%v/%d", nip, route.Bits())
++		}
++	}
++	return 0, errors.New("no matching route lookup reply")
++}
++
++func routeLookupIncludes(r *route.RouteMessage, ip netip.Addr) bool {
++	if len(r.Addrs) <= unix.RTAX_DST {
++		return false
++	}
++	toIP := func(a route.Addr) netip.Addr {
++		switch v := a.(type) {
++		case *route.Inet4Addr:
++			return netip.AddrFrom4(v.IP)
++		case *route.Inet6Addr:
++			return netip.AddrFrom16(v.IP)
++		}
++		return netip.Addr{}
++	}
++	dst := toIP(r.Addrs[unix.RTAX_DST])
++	if !dst.IsValid() || dst.BitLen() != ip.BitLen() {
++		return false
++	}
++	bits := dst.BitLen()
++	if r.Flags&unix.RTF_HOST == 0 && dst.IsUnspecified() {
++		bits = 0
++	}
++	if r.Flags&unix.RTF_HOST == 0 && len(r.Addrs) > unix.RTAX_NETMASK {
++		mask := toIP(r.Addrs[unix.RTAX_NETMASK])
++		if mask.IsValid() {
++			n, size := net.IPMask(mask.AsSlice()).Size()
++			if size != dst.BitLen() {
++				return false
++			}
++			bits = n
++		}
++	}
++	return netip.PrefixFrom(dst, bits).Contains(ip)
++}
+diff --git a/net/tsdial/native_control_test.go b/net/tsdial/native_control_test.go
+new file mode 100644
+index 0000000..0b96593
+--- /dev/null
++++ b/net/tsdial/native_control_test.go
+@@ -0,0 +1,110 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++package tsdial
++
++import (
++	"context"
++	"errors"
++	"net"
++	"tailscale.com/net/netmon"
++	"testing"
++	"time"
++)
++
++func TestNativeControlGeneration(t *testing.T) {
++	d := &Dialer{}
++	var remote net.Conn
++	d.SetSystemDialerForTest(func(ctx context.Context, network, addr string) (net.Conn, error) {
++		a, b := net.Pipe()
++		remote = b
++		return a, nil
++	})
++	c, e := d.systemDial(context.Background(), "tcp", "example:443", true)
++	if e != nil {
++		t.Fatal(e)
++	}
++	r := remote
++	defer r.Close()
++	ordinary, e := d.systemDial(context.Background(), "tcp", "other:443", false)
++	if e != nil {
++		t.Fatal(e)
++	}
++	other := remote
++	defer other.Close()
++	d.InvalidateNativeControl(1)
++	r.SetReadDeadline(time.Now().Add(time.Second))
++	if _, e = r.Read(make([]byte, 1)); e == nil || (func() bool { var ne net.Error; return errors.As(e, &ne) && ne.Timeout() })() {
++		t.Fatal("old control not closed")
++	}
++	_ = c.Close()
++	// Existing non-control connections are untouched by the control reset.
++	go func() { _, _ = ordinary.Write([]byte{7}) }()
++	other.SetReadDeadline(time.Now().Add(time.Second))
++	buf := make([]byte, 1)
++	if _, e = other.Read(buf); e != nil || buf[0] != 7 {
++		t.Fatalf("ordinary affected: %v", e)
++	}
++	c, e = d.systemDial(context.Background(), "tcp", "example:443", true)
++	if e != nil {
++		t.Fatal(e)
++	}
++	r2 := remote
++	defer r2.Close()
++	d.linkChanged(&netmon.ChangeDelta{NativePathChanged: true, NativePathGeneration: 1, DefaultInterfaceChanged: true})
++	go func() { _, _ = c.Write([]byte{9}) }()
++	r2.SetReadDeadline(time.Now().Add(time.Second))
++	if _, e = r2.Read(buf); e != nil || buf[0] != 9 {
++		t.Fatalf("same generation closed fresh control: %v", e)
++	}
++	_ = ordinary.Close()
++	_ = d.Close()
++}
++func TestNativeControlPendingCancel(t *testing.T) {
++	d := &Dialer{}
++	started := make(chan struct{})
++	done := make(chan error, 1)
++	d.SetSystemDialerForTest(func(ctx context.Context, network, addr string) (net.Conn, error) {
++		close(started)
++		<-ctx.Done()
++		return nil, ctx.Err()
++	})
++	go func() { _, e := d.systemDial(context.Background(), "tcp", "example:443", true); done <- e }()
++	<-started
++	d.InvalidateNativeControl(1)
++	select {
++	case e := <-done:
++		if !errors.Is(e, context.Canceled) {
++			t.Fatal(e)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("pending control dial wasn't canceled")
++	}
++	d.Close()
++	// A racing dial that succeeds ignoring cancellation must not publish a stale connection.
++	d = &Dialer{}
++	started = make(chan struct{})
++	release := make(chan struct{})
++	done = make(chan error, 1)
++	var remote net.Conn
++	d.SetSystemDialerForTest(func(ctx context.Context, network, addr string) (net.Conn, error) {
++		close(started)
++		<-release
++		a, b := net.Pipe()
++		remote = b
++		return a, nil
++	})
++	go func() { _, e := d.systemDial(context.Background(), "tcp", "example:443", true); done <- e }()
++	<-started
++	d.InvalidateNativeControl(2)
++	close(release)
++	select {
++	case e := <-done:
++		if !errors.Is(e, context.Canceled) {
++			t.Fatal(e)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("stale dial remained")
++	}
++	remote.Close()
++	d.Close()
++}
+diff --git a/wgengine/router/osrouter/router_ios_reconcile.go b/wgengine/router/osrouter/router_ios_reconcile.go
+new file mode 100644
+index 0000000..bd7d3af
+--- /dev/null
++++ b/wgengine/router/osrouter/router_ios_reconcile.go
+@@ -0,0 +1,400 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build darwin || freebsd
++
++package osrouter
++
++import (
++	"errors"
++	"fmt"
++	"github.com/gaissmai/bart"
++	"net"
++	"net/netip"
++	"sync"
++
++	"time"
++
++	"golang.org/x/sys/unix"
++	"tailscale.com/health"
++	"tailscale.com/net/netmon"
++	"tailscale.com/net/routetable"
++	"tailscale.com/types/logger"
++	"tailscale.com/wgengine/router"
++)
++
++// iosRouteSnapshot is an observed kernel generation, not a cached config.
++type iosRouteSnapshot struct {
++	index        int
++	addrs        map[netip.Prefix]bool
++	own, foreign map[netip.Prefix]bool // usable unscoped entries only
++}
++
++type iosRouteOps struct {
++	snapshot func() (iosRouteSnapshot, error)
++	route    func(netip.Prefix, int) error
++	addr     func(netip.Prefix, bool) error
++	lookup   func(netip.Addr) (int, error)
++}
++
++// iosRouteReconciler adapts upstream #23247 to the native utun backend.
++// Only verified, unscoped routes pointing at this interface count as applied.
++// A competing VPN's route is never replaced by RTM_CHANGE or intentionally deleted.
++type iosRouteReconciler struct {
++	mu                              sync.Mutex
++	logf                            logger.Logf
++	health                          *health.Tracker
++	ops                             iosRouteOps
++	index                           int // immutable identity of the TUN device opened by this daemon
++	wantRoutes, wantAddrs           map[netip.Prefix]bool
++	peerHosts                       map[netip.Prefix]bool
++	appliedRoutes, appliedAddrs     map[netip.Prefix]bool
++	timer                           *time.Timer
++	generation                      uint64
++	retries                         int
++	closed                          bool
++	unregisterRoute, unregisterLink func()
++}
++
++func newIOSRouteReconciler(r *userspaceBSDRouter, ifindex int) *iosRouteReconciler {
++	x := &iosRouteReconciler{logf: r.logf, health: r.health, index: ifindex}
++	x.ops = iosRouteOps{
++		snapshot: func() (iosRouteSnapshot, error) { return snapshotIOSRoutes(r.tunname, ifindex) },
++		route:    func(p netip.Prefix, op int) error { return r.setIOSRoute(p, op, ifindex) },
++		lookup:   routetable.RouteInterfaceIndex,
++		addr: func(p netip.Prefix, remove bool) error {
++			if ifc, e := net.InterfaceByName(r.tunname); e != nil || ifc.Index != ifindex {
++				return errors.New("utun interface identity changed")
++			}
++			return iosSetAddr(r.tunname, p, remove)
++		},
++	}
++	if r.netMon != nil {
++		x.unregisterRoute = r.netMon.RegisterRouteChangeCallback(x.onRouteChange)
++		x.unregisterLink = r.netMon.RegisterChangeCallback(func(*netmon.ChangeDelta) { x.dirty() })
++	}
++	return x
++}
++
++func snapshotIOSRoutes(name string, index int) (out iosRouteSnapshot, retErr error) {
++	defer func() {
++		if recover() != nil {
++			out = iosRouteSnapshot{}
++			retErr = errors.New("native route snapshot RIB parse failed")
++		}
++	}()
++	s := iosRouteSnapshot{index: index, addrs: map[netip.Prefix]bool{}, own: map[netip.Prefix]bool{}, foreign: map[netip.Prefix]bool{}}
++	ifc, err := net.InterfaceByName(name)
++	if err != nil {
++		return s, err
++	}
++	if ifc.Index != index {
++		return s, errors.New("utun interface identity changed")
++	}
++	addrs, err := ifc.Addrs()
++	if err != nil {
++		return s, err
++	}
++	for _, a := range addrs {
++		if p, e := netip.ParsePrefix(a.String()); e == nil {
++			s.addrs[p] = true
++		}
++	}
++	entries, err := routetable.Get(0)
++	if err != nil {
++		return s, err
++	}
++	// Darwin's RTF_IFSCOPE is 0x1000000. A scoped route must not be
++	// mistaken for an effective global route, particularly on another VPN.
++	const ifscope = 0x1000000
++	for _, e := range entries {
++		p := e.Dst.Prefix.Masked()
++		if !p.IsValid() {
++			continue
++		}
++		sys, ok := e.Sys.(routetable.RouteEntryBSD)
++		if !ok || sys.RawFlags&ifscope != 0 {
++			continue
++		}
++		if sys.InterfaceIdx == index && e.Interface == name && (sys.GatewayIdx == 0 || sys.GatewayIdx == index) && sys.RawFlags&unix.RTF_UP != 0 && sys.RawFlags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) == 0 {
++			s.own[p] = true
++		} else if sys.InterfaceIdx != index || e.Interface != name || (sys.GatewayIdx != 0 && sys.GatewayIdx != index) {
++			s.foreign[p] = true
++		}
++	}
++	// The route dump's interface-name mapping and the address lookup can race.
++	if ifc, err = net.InterfaceByName(name); err != nil || ifc.Index != index {
++		return s, errors.New("utun interface identity changed")
++	}
++	return s, nil
++}
++
++func prefixSet(ps []netip.Prefix, mask bool) map[netip.Prefix]bool {
++	m := make(map[netip.Prefix]bool, len(ps))
++	for _, p := range ps {
++		if mask {
++			p = p.Masked()
++		}
++		m[p] = true
++	}
++	return m
++}
++
++func (x *iosRouteReconciler) set(cfg *router.Config) error {
++	x.mu.Lock()
++	defer x.mu.Unlock()
++	if x.closed {
++		return errors.New("native router closed")
++	}
++	if cfg == nil {
++		cfg = &shutdownConfig
++	}
++	x.wantRoutes = prefixSet(cfg.Routes, true)
++	x.wantAddrs = prefixSet(cfg.LocalAddrs, false)
++	x.peerHosts = prefixSet(cfg.NativePeerHosts, true)
++	x.cancelLocked()
++	x.retries = 0
++	err := x.reconcileLocked()
++	x.reportLocked(err)
++	if err != nil {
++		x.retryLocked()
++	}
++	return err
++}
++
++func (x *iosRouteReconciler) reconcileLocked() error {
++	if len(x.wantRoutes)+len(x.wantAddrs)+len(x.appliedRoutes)+len(x.appliedAddrs) == 0 {
++		return nil
++	}
++	s, err := x.ops.snapshot()
++	if err != nil {
++		return fmt.Errorf("native routing: snapshot: %w", err)
++	}
++	if s.index != x.index {
++		return errors.New("native routing: utun interface identity changed")
++	}
++	// Delete only an entry previously verified on this exact interface, and
++	// only while a fresh snapshot still identifies it as our unscoped route.
++	// XNU has no atomic compare-and-delete; fail closed on any foreign entry.
++	var errs []error
++	changed := false
++	for p := range x.appliedRoutes {
++		if x.wantRoutes[p] || !s.own[p] || s.foreign[p] {
++			continue
++		}
++		fresh, e := x.ops.snapshot()
++		if e != nil {
++			errs = append(errs, e)
++			continue
++		}
++		if fresh.index != x.index || !fresh.own[p] || fresh.foreign[p] {
++			continue
++		}
++		changed = true
++		if e := x.ops.route(p, unix.RTM_DELETE); e != nil && !errors.Is(e, unix.ESRCH) {
++			errs = append(errs, fmt.Errorf("remove route %v: %w", p, e))
++		}
++	}
++	for p := range x.appliedAddrs {
++		if !x.wantAddrs[p] && s.addrs[p] {
++			changed = true
++			if e := x.ops.addr(p, true); e != nil {
++				errs = append(errs, fmt.Errorf("remove address %v: %w", p, e))
++			}
++		}
++	}
++	for p := range x.wantAddrs {
++		if !s.addrs[p] {
++			changed = true
++			if e := x.ops.addr(p, false); e != nil {
++				errs = append(errs, fmt.Errorf("add address %v: %w", p, e))
++			}
++		}
++	}
++	// Re-read after changing addresses: Darwin may add/remove connected routes.
++	if changed {
++		s, err = x.ops.snapshot()
++		if err != nil {
++			return fmt.Errorf("native routing: snapshot: %w", err)
++		}
++		if s.index != x.index {
++			return errors.New("native routing: utun interface identity changed")
++		}
++	}
++	changed = false
++	lookupHosts := map[netip.Prefix]bool{}
++	for p := range x.wantRoutes {
++		if p.IsSingleIP() && !x.appliedRoutes[p] {
++			lookupHosts[p] = true
++		}
++		if s.own[p] {
++			continue
++		}
++		if s.foreign[p] {
++			errs = append(errs, fmt.Errorf("route %v owned by another interface", p))
++			continue
++		}
++		changed = true
++		if p.IsSingleIP() {
++			lookupHosts[p] = true
++		}
++		if e := x.ops.route(p, unix.RTM_ADD); e != nil && !errors.Is(e, unix.EEXIST) {
++			errs = append(errs, fmt.Errorf("add route %v: %w", p, e))
++		}
++	}
++	// EEXIST and successful writes are both provisional until verified in RIB.
++	if changed {
++		s, err = x.ops.snapshot()
++		if err != nil {
++			return fmt.Errorf("native routing: snapshot: %w", err)
++		}
++		if s.index != x.index {
++			return errors.New("native routing: utun interface identity changed")
++		}
++	}
++	appliedR := map[netip.Prefix]bool{}
++	appliedA := map[netip.Prefix]bool{}
++	for p := range x.wantRoutes {
++		if s.own[p] && !s.foreign[p] {
++			if lookupHosts[p] && x.ops.lookup != nil {
++				idx, e := x.ops.lookup(p.Addr())
++				if e != nil || idx != x.index {
++					errs = append(errs, fmt.Errorf("route %v effective lookup not on own utun", p))
++					continue
++				}
++			}
++			appliedR[p] = true
++		} else {
++			errs = append(errs, fmt.Errorf("route %v not installed on own utun", p))
++		}
++	}
++	// Only an actual authorized host can be marked shadowed. Carrier CGNAT
++	// addresses or unrelated routes inside an aggregate do not imply conflict.
++	if len(x.peerHosts) > 0 {
++		var own, foreign bart.Lite
++		for p := range s.own {
++			own.Insert(p)
++		}
++		for p := range s.foreign {
++			foreign.Insert(p)
++		}
++		for host := range x.peerHosts {
++			ownP, ownOK := own.LookupPrefixLPM(host)
++			foreignP, foreignOK := foreign.LookupPrefixLPM(host)
++			if foreignOK && (!ownOK || foreignP.Bits() > ownP.Bits()) && x.ops.lookup != nil {
++				idx, e := x.ops.lookup(host.Addr())
++				if e != nil || idx != x.index {
++					errs = append(errs, fmt.Errorf("authorized Tailnet host %v is shadowed by another route", host))
++				}
++			}
++		}
++	}
++
++	for p := range x.wantAddrs {
++		if s.addrs[p] {
++			appliedA[p] = true
++		} else {
++			errs = append(errs, fmt.Errorf("address %v not installed on own utun", p))
++		}
++	}
++	// Retain a failed removal for the next event/retry, never adopt foreign routes.
++	for p := range x.appliedRoutes {
++		if !x.wantRoutes[p] && s.own[p] && !s.foreign[p] {
++			appliedR[p] = true
++			errs = append(errs, fmt.Errorf("stale own route %v", p))
++		}
++	}
++	for p := range x.appliedAddrs {
++		if !x.wantAddrs[p] && s.addrs[p] {
++			appliedA[p] = true
++			errs = append(errs, fmt.Errorf("stale own address %v", p))
++		}
++	}
++	x.appliedRoutes, x.appliedAddrs = appliedR, appliedA
++	return errors.Join(errs...)
++}
++func (x *iosRouteReconciler) reportLocked(err error) {
++	if err != nil && x.logf != nil {
++		x.logf("native routing: %v", err)
++	}
++	if x.health != nil {
++		x.health.SetRouterHealth(err)
++	}
++}
++func (x *iosRouteReconciler) cancelLocked() {
++	x.generation++
++	if x.timer != nil {
++		x.timer.Stop()
++		x.timer = nil
++	}
++}
++func (x *iosRouteReconciler) scheduleLocked(delay time.Duration) {
++	if x.closed || x.timer != nil {
++		return
++	}
++	gen := x.generation
++	x.timer = time.AfterFunc(delay, func() {
++		x.mu.Lock()
++		defer x.mu.Unlock()
++		if x.closed || gen != x.generation {
++			return
++		}
++		x.timer = nil
++		err := x.reconcileLocked()
++		x.reportLocked(err)
++		if err != nil {
++			x.retryLocked()
++		} else {
++			x.retries = 0
++		}
++	})
++}
++func (x *iosRouteReconciler) retryLocked() {
++	const maxRetries = 3
++	if x.retries >= maxRetries {
++		return
++	}
++	x.retries++
++	x.scheduleLocked(time.Duration(1<<uint(x.retries-1)) * 250 * time.Millisecond)
++}
++func (x *iosRouteReconciler) dirty() {
++	x.mu.Lock()
++	defer x.mu.Unlock()
++	if x.closed || len(x.wantRoutes)+len(x.wantAddrs)+len(x.appliedRoutes)+len(x.appliedAddrs) == 0 {
++		return
++	}
++	x.retries = 0
++	x.scheduleLocked(100 * time.Millisecond)
++}
++func (x *iosRouteReconciler) onRouteChange(e netmon.RouteChange) {
++	x.mu.Lock()
++	defer x.mu.Unlock()
++	if x.closed {
++		return
++	}
++	relevant := e.Rescan || e.InterfaceIndex == x.index
++	if e.Prefix.IsValid() {
++		for p := range x.wantRoutes {
++			if p.Contains(e.Prefix.Addr()) || e.Prefix.Contains(p.Addr()) {
++				relevant = true
++				break
++			}
++		}
++	}
++	if relevant && len(x.wantRoutes)+len(x.wantAddrs)+len(x.appliedRoutes)+len(x.appliedAddrs) > 0 {
++		x.retries = 0
++		x.scheduleLocked(100 * time.Millisecond)
++	}
++}
++func (x *iosRouteReconciler) close() {
++	x.mu.Lock()
++	x.closed = true
++	x.cancelLocked()
++	x.mu.Unlock()
++	if x.unregisterRoute != nil {
++		x.unregisterRoute()
++	}
++	if x.unregisterLink != nil {
++		x.unregisterLink()
++	}
++}
+diff --git a/wgengine/router/osrouter/router_ios_reconcile_test.go b/wgengine/router/osrouter/router_ios_reconcile_test.go
+new file mode 100644
+index 0000000..66d2f3b
+--- /dev/null
++++ b/wgengine/router/osrouter/router_ios_reconcile_test.go
+@@ -0,0 +1,181 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build darwin || freebsd
++
++package osrouter
++
++import (
++	"errors"
++	"golang.org/x/sys/unix"
++	"net/netip"
++	"sync"
++	"tailscale.com/net/netmon"
++	"tailscale.com/wgengine/router"
++	"testing"
++	"time"
++)
++
++func TestIOSRouteReconcile(t *testing.T) {
++	v4 := netip.MustParsePrefix("100.100.10.2/32")
++	v6 := netip.MustParsePrefix("fd7a:115c:a1e0::2/128")
++	l := netip.MustParsePrefix("100.100.10.1/32")
++	cfg := &router.Config{LocalAddrs: []netip.Prefix{l}, Routes: []netip.Prefix{v4, v6}}
++	for _, tc := range []string{"healthy-and-deleted", "foreign", "EEXIST-foreign", "EEXIST-own", "write-loss", "address-loss", "index-change", "snapshot-error", "shutdown-no-foreign", "event-and-close", "effective-host", "shadowing", "carrier-unrelated", "empty"} {
++		t.Run(tc, func(t *testing.T) {
++			var mu sync.Mutex
++			s := iosRouteSnapshot{index: 5, addrs: map[netip.Prefix]bool{}, own: map[netip.Prefix]bool{}, foreign: map[netip.Prefix]bool{}}
++			writes, snapshots := 0, 0
++			fail := false
++			lookupIndex := 5
++			var snapshotErr error
++			x := &iosRouteReconciler{index: 5, logf: t.Logf}
++			x.ops = iosRouteOps{snapshot: func() (iosRouteSnapshot, error) { mu.Lock(); defer mu.Unlock(); snapshots++; return s, snapshotErr }, route: func(p netip.Prefix, op int) error {
++				mu.Lock()
++				defer mu.Unlock()
++				writes++
++				if fail {
++					return unix.EIO
++				}
++				if tc == "EEXIST-foreign" {
++					s.foreign[p] = true
++					return unix.EEXIST
++				}
++				if op == unix.RTM_DELETE {
++					delete(s.own, p)
++				} else {
++					s.own[p] = true
++				}
++				if tc == "EEXIST-own" {
++					return unix.EEXIST
++				}
++				return nil
++			}, addr: func(p netip.Prefix, del bool) error {
++				mu.Lock()
++				defer mu.Unlock()
++				writes++
++				if del {
++					delete(s.addrs, p)
++				} else {
++					s.addrs[p] = true
++				}
++				return nil
++			}, lookup: func(netip.Addr) (int, error) { return lookupIndex, nil }}
++			defer x.close()
++			switch tc {
++			case "empty":
++				snapshotErr = errors.New("unavailable")
++				if e := x.set(nil); e != nil || snapshots != 0 {
++					t.Fatalf("empty Set tried RIB: %v %d", e, snapshots)
++				}
++				return
++			case "foreign":
++				s.foreign[v4] = true
++				if e := x.set(cfg); e == nil || x.appliedRoutes[v4] || s.own[v4] {
++					t.Fatal("adopted foreign")
++				}
++				return
++			case "EEXIST-foreign":
++				if e := x.set(cfg); e == nil || x.appliedRoutes[v4] {
++					t.Fatal("EEXIST accepted without own verification")
++				}
++				return
++			case "write-loss":
++				fail = true
++				if e := x.set(cfg); e == nil || x.appliedRoutes[v4] {
++					t.Fatal("failed write accepted")
++				}
++				fail = false
++				if e := x.set(cfg); e != nil || !s.own[v4] {
++					t.Fatalf("unchanged config failed repair: %v", e)
++				}
++				return
++			case "effective-host":
++				lookupIndex = 7
++				if e := x.set(cfg); e == nil || x.appliedRoutes[v4] {
++					t.Fatal("ineffective host accepted")
++				}
++				return
++			case "carrier-unrelated":
++				agg := netip.MustParsePrefix("100.64.0.0/10")
++				s.foreign[netip.MustParsePrefix("100.115.1.209/32")] = true
++				if e := x.set(&router.Config{Routes: []netip.Prefix{agg}, NativePeerHosts: []netip.Prefix{v4}}); e != nil {
++					t.Fatalf("unrelated carrier route: %v", e)
++				}
++				return
++			case "shadowing":
++				agg := netip.MustParsePrefix("100.64.0.0/10")
++				s.foreign[v4] = true
++				lookupIndex = 7
++				if e := x.set(&router.Config{Routes: []netip.Prefix{agg}, NativePeerHosts: []netip.Prefix{v4}}); e == nil {
++					t.Fatal("more-specific foreign host not detected")
++				}
++				return
++			}
++			if e := x.set(cfg); e != nil {
++				t.Fatal(e)
++			}
++			if !x.appliedRoutes[v4] || !x.appliedRoutes[v6] || !x.appliedAddrs[l] {
++				t.Fatal("not verified")
++			}
++			switch tc {
++			case "healthy-and-deleted":
++				w, ss := writes, snapshots
++				if e := x.set(cfg); e != nil || writes != w || snapshots != ss+1 {
++					t.Fatalf("healthy no-op expected, %v %d %d", e, writes-w, snapshots-ss)
++				}
++				delete(s.own, v6)
++				if e := x.set(cfg); e != nil || !s.own[v6] || writes != w+1 {
++					t.Fatalf("missing /128 not restored: %v", e)
++				}
++			case "address-loss":
++				delete(s.addrs, l)
++				if e := x.set(cfg); e != nil || !s.addrs[l] {
++					t.Fatal("missing address not repaired", e)
++				}
++			case "index-change":
++				s.index = 6
++				w := writes
++				if e := x.set(cfg); e == nil || writes != w {
++					t.Fatal("replacement interface was modified")
++				}
++			case "snapshot-error":
++				w := writes
++				snapshotErr = errors.New("unavailable")
++				if e := x.set(cfg); e == nil || writes != w {
++					t.Fatal("snapshot failure allowed writes")
++				}
++			case "shutdown-no-foreign":
++				delete(s.own, v4)
++				s.foreign[v4] = true
++				if e := x.set(nil); e != nil || !s.foreign[v4] || s.own[v6] || s.addrs[l] {
++					t.Fatalf("shutdown damaged foreign or retained own: %v", e)
++				}
++			case "event-and-close":
++				mu.Lock()
++				delete(s.own, v6)
++				w, ss := writes, snapshots
++				mu.Unlock()
++				for i := 0; i < 30; i++ {
++					x.onRouteChange(netmon.RouteChange{Prefix: v6, InterfaceIndex: 5})
++				}
++				time.Sleep(180 * time.Millisecond)
++				mu.Lock()
++				if !s.own[v6] || writes != w+1 || snapshots > ss+2 {
++					t.Errorf("event coalescing: writes=%d snapshots=%d", writes-w, snapshots-ss)
++				}
++				delete(s.own, v6)
++				w = writes
++				mu.Unlock()
++				x.onRouteChange(netmon.RouteChange{Prefix: v6})
++				x.close()
++				time.Sleep(150 * time.Millisecond)
++				mu.Lock()
++				if s.own[v6] || writes != w {
++					t.Error("callback writes after Close")
++				}
++				mu.Unlock()
++			}
++		})
++	}
++}
 diff --git a/wgengine/router/osrouter/router_userspace_ios.go b/wgengine/router/osrouter/router_userspace_ios.go
 new file mode 100644
+index 0000000..8843022
 --- /dev/null
 +++ b/wgengine/router/osrouter/router_userspace_ios.go
 @@ -0,0 +1,202 @@
@@ -364,6 +2163,7 @@ new file mode 100644
 +}
 diff --git a/wgengine/router/osrouter/router_userspace_notios.go b/wgengine/router/osrouter/router_userspace_notios.go
 new file mode 100644
+index 0000000..ea9e8ca
 --- /dev/null
 +++ b/wgengine/router/osrouter/router_userspace_notios.go
 @@ -0,0 +1,18 @@

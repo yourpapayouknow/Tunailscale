@@ -77,6 +77,7 @@ private struct TSAccountDraft {
 @MainActor
 public final class TSViewModel: ObservableObject {
     @Published public var isConnected: Bool = false
+    @Published private var nativeRouteReady = true
     @Published public var isLoggedIn: Bool = false
     @Published public var backendState: String = "Checking" // Running, NeedsLogin, Stopped, Unavailable
     @Published public var accountTitle: String = "Not Connected"
@@ -154,11 +155,13 @@ public final class TSViewModel: ObservableObject {
     }
     #endif
 
+    public var routeReadyForDisplay: Bool { isConnected && nativeRouteReady }
+
     // 未取得实时状态时不显示已断开
     public var connectionTitle: String {
         if backendState == "Checking" { return TSLocalization.tr("Checking...") }
         if backendState == "Unavailable" { return TSLocalization.tr("Status Unavailable") }
-        if backendState == "Starting" { return TSLocalization.tr("Connecting...") }
+        if backendState == "Starting" || (backendState == "Running" && isConnected && !nativeRouteReady) { return TSLocalization.tr("Connecting...") }
         return TSLocalization.tr(isConnected ? "Connected" : "Not Connected")
     }
 
@@ -628,6 +631,7 @@ public final class TSViewModel: ObservableObject {
                 if self.errorMessage?.hasPrefix("Socket: ") == true { self.errorMessage = nil }
                 self.latestAuthUrl = status.authUrl ?? ""
                 self.backendState = status.backendState
+                self.nativeRouteReady = status.nativeRouteReady
                 let tunnelActive = socketPath == TSDaemonMode.tunnel.socketPath
 
                 if status.backendState == "Running" {
@@ -646,7 +650,7 @@ public final class TSViewModel: ObservableObject {
                     } else {
                         self.accountTitle = ip
                     }
-                    self.accountSubtitle = TSLocalization.tr(tunnelActive ? "Connected" : "Not Connected")
+                    self.accountSubtitle = self.connectionTitle
                 } else if status.backendState == "NeedsLogin" {
                     self.isConnected = false
                     self.isLoggedIn = false

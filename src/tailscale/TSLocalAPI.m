@@ -274,6 +274,8 @@ static NSString *sCustomSocketPath = nil;
 
         TSTailscaleStatus *st = [[TSTailscaleStatus alloc] init];
         
+        id routeReadyVal = dict[@"NativeRouteReady"];
+        st.nativeRouteReady = ![routeReadyVal isKindOfClass:NSNumber.class] || [routeReadyVal boolValue];
         id backendStateVal = dict[@"BackendState"];
         if (backendStateVal && [backendStateVal isKindOfClass:[NSString class]]) {
             st.backendState = (NSString *)backendStateVal;

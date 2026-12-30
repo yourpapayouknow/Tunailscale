@@ -78,11 +78,11 @@ public struct HomeView: View {
                     // 大电源图标 (原版尺寸，加粗字重与海沫绿光泽)
                     Image(systemName: "power")
                         .font(.system(size: 68, weight: .bold))
-                        .foregroundColor(viewModel.isConnected ? TSTheme.primaryLight : TSTheme.textSecondary.opacity(0.5))
+                        .foregroundColor(viewModel.routeReadyForDisplay ? TSTheme.primaryLight : TSTheme.textSecondary.opacity(0.5))
                         .frame(width: 104, height: 104)
                         .background(
                             Circle()
-                                .fill(viewModel.isConnected ? TSTheme.primaryLight.opacity(0.12) : Color.clear)
+                                .fill(viewModel.routeReadyForDisplay ? TSTheme.primaryLight.opacity(0.12) : Color.clear)
                         )
 
                     // 状态标题随系统文字大小缩放

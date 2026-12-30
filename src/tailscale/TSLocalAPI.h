@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface TSTailscaleStatus : NSObject
+@property (nonatomic, assign) BOOL nativeRouteReady;
 @property (nonatomic, copy) NSString *backendState; /* Running, NeedsLogin, Stopped */
 @property (nonatomic, copy) NSString *selfIp;
 @property (nonatomic, copy, nullable) NSString *selfName;
